@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -192,7 +193,9 @@ int main(int argc, char** argv) {
 
     std::printf("[design] background coefficient design\n");
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ready = waitUntilReady(r, 60.0);
+    // Cold design is a few seconds natively; emulators (qemu) need far longer.
+    const char* tEnv = std::getenv("AETHER_SMOKE_TIMEOUT");
+    const bool ready = waitUntilReady(r, tEnv ? std::atof(tEnv) : 60.0);
     const double tReady = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     CHECK(ready, "plugin never produced sound");
     std::printf("  ready after %.2f s\n", tReady);
