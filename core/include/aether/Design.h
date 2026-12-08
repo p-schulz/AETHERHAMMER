@@ -46,6 +46,17 @@ struct ModalString {
     std::array<float, kMaxStringModes> cB{};      // q -> bridge force
 };
 
+// Rear duplex segment: modes driven by the bridge velocity, force back into
+// the bridge zone (two modes, all strings of the chorus combined).
+constexpr int kDuplexModes = 2;
+struct DuplexCoeffs {
+    int   numModes = 0;
+    float a1[kDuplexModes]{}, a2[kDuplexModes]{};
+    float bv1[kDuplexModes]{}, bv2[kDuplexModes]{};
+    float cB[kDuplexModes]{};
+    float freq = 0;     // segment fundamental (info)
+};
+
 struct KeyCoeffs {
     StringModel model = StringModel::Waveguide;
     int   numStrings = 1;
@@ -69,6 +80,7 @@ struct KeyCoeffs {
     ModalString modal[kMaxStringsPerKey];
     // hammer
     HammerCoeffs hammer;
+    DuplexCoeffs duplex;
 };
 
 struct BoardCoeffs {

@@ -76,7 +76,8 @@ float OutputStage::micSample(const OutputCoeffs& c, int m, float* lp) const {
 }
 
 void OutputStage::process(int n, const float (*lowZ)[kMaxSubBlock], const float (*hiX)[kMaxSubBlock],
-                          const float* caseX, bool roomOn, float width, float* outL, float* outR) {
+                          const float* caseX, const float* caseDirect, bool roomOn, float width, float* outL,
+                          float* outR) {
     const OutputCoeffs& c = cur_;
     const int Ns = c.numSections;
     const int M = c.numMics;
@@ -106,7 +107,7 @@ void OutputStage::process(int n, const float (*lowZ)[kMaxSubBlock], const float 
             cy1_[k] = y;
             cs += y;
         }
-        src[kCaseSource] = cs;
+        src[kCaseSource] = cs + caseDirect[s];
         float feed = 0;
         for (int i = 0; i < kNumSources; ++i) {
             src_[i][wpos_ & srcMask_] = src[i];

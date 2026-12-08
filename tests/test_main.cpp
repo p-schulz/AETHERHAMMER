@@ -22,6 +22,9 @@ using namespace aether::tools;
 // ---- allocation counter --------------------------------------------------
 static std::atomic<bool> gCountAllocs{false};
 static std::atomic<long> gAllocs{0};
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete" // malloc/free pair is intended
+#endif
 void* operator new(std::size_t n) {
     if (gCountAllocs.load(std::memory_order_relaxed)) gAllocs.fetch_add(1);
     if (void* p = std::malloc(n ? n : 1)) return p;
@@ -60,8 +63,12 @@ static std::vector<float> mono(const std::vector<float>& L, const std::vector<fl
     return m;
 }
 
-// Physics measurements look at the instrument, not at the hall.
-static void dryRoom(Engine& e) { e.setParam(ParamId::RoomOn, 0.0f); }
+// Physics measurements look at the strings, not at the hall or the action.
+static void dryRoom(Engine& e) {
+    e.setParam(ParamId::RoomOn, 0.0f);
+    for (ParamId p : {ParamId::NoiseKey, ParamId::NoiseHammer, ParamId::NoiseDamper, ParamId::NoisePedal})
+        e.setParam(p, 0.0f);
+}
 
 // ---- tests ---------------------------------------------------------------
 
@@ -474,6 +481,108 @@ static void testOutputChain() {
     }
 }
 
+// Renders with the given parameters (room off) and returns the mono mix.
+static std::vector<float> renderDry(std::initializer_list<std::pair<ParamId, float>> ps, const Score& s, double secs) {
+    Engine e;
+    e.setParam(ParamId::RoomOn, 0.0f);
+    for (auto& p : ps) e.setParam(p.first, p.second);
+    e.prepare(kFs, 128);
+    std::vector<float> L, R;
+    render(e, s, secs, L, R);
+    return mono(L, R);
+}
+
+static std::vector<float> diff(const std::vector<float>& a, const std::vector<float>& b) {
+    std::vector<float> d(a.size());
+    for (size_t i = 0; i < a.size(); ++i) d[i] = a[i] - b[i];
+    return d;
+}
+
+static void testActionNoise() {
+    std::printf("[noise] key, key bed, back check, damper, pedal\n");
+    const std::pair<ParamId, float> off[] = {{ParamId::NoiseKey, 0}, {ParamId::NoiseHammer, 0},
+                                             {ParamId::NoiseDamper, 0}, {ParamId::NoisePedal, 0}};
+    // A forte C4, released after 0.6 s: each noise against the note itself.
+    Score s;
+    s.note(0.05, 60, 110, 0.6);
+    const auto quiet = renderDry({off[0], off[1], off[2], off[3]}, s, 1.2);
+    const double note = rmsDb(quiet, 0.05, 0.35);
+    struct Case { const char* name; ParamId p; double t0, t1, lo, hi; };
+    const Case cases[] = {
+        {"key + key bed", ParamId::NoiseKey, 0.04, 0.25, -50, -28},
+        {"back check", ParamId::NoiseHammer, 0.04, 0.25, -60, -30},
+        {"damper (release)", ParamId::NoiseDamper, 0.64, 0.9, -70, -25},
+    };
+    for (const Case& c : cases) {
+        std::vector<std::pair<ParamId, float>> ps(std::begin(off), std::end(off));
+        for (auto& p : ps) if (p.first == c.p) p.second = 1.0f;
+        Engine e;
+        e.setParam(ParamId::RoomOn, 0.0f);
+        for (auto& p : ps) e.setParam(p.first, p.second);
+        e.prepare(kFs, 128);
+        std::vector<float> L, R;
+        render(e, s, 1.2, L, R);
+        const auto d = diff(mono(L, R), quiet);
+        const double rel = rmsDb(d, c.t0, c.t1) - note;
+        std::printf("  %-17s %+6.1f dB below the note's first 0.3 s\n", c.name, rel);
+        CHECK(rel > c.lo && rel < c.hi, "%s at %+.1f dB", c.name, rel);
+    }
+    // Pedal alone: silent without noise, audible with it, still quiet.
+    Score ped;
+    ped.cc(0.1, 64, 127);
+    ped.cc(1.0, 64, 0);
+    const auto pedOff = renderDry({off[0], off[1], off[2], off[3]}, ped, 1.5);
+    const auto pedOn = renderDry({{ParamId::NoisePedal, 1}, {ParamId::NoiseDamper, 1}}, ped, 1.5);
+    double peak0 = 0, peak1 = 0;
+    for (float v : pedOff) peak0 = std::max(peak0, double(std::fabs(v)));
+    for (float v : pedOn) peak1 = std::max(peak1, double(std::fabs(v)));
+    const double press = rmsDb(pedOn, 0.1, 0.5) - note, release = rmsDb(pedOn, 1.0, 1.4) - note;
+    std::printf("  pedal press %+.1f dB, release %+.1f dB, peak %.1f dBFS (noise off: %.1e)\n", press, release,
+                20 * std::log10(peak1 + 1e-30), peak0);
+    CHECK(peak0 == 0.0, "pedal without noise is not silent (%.2e)", peak0);
+    CHECK(press > -60 && press < -15, "pedal press at %+.1f dB", press);
+    CHECK(release > -70 && release < -15, "pedal release at %+.1f dB", release);
+    // A pedal press while strings ring: the damper lift kicks the strings.
+    Score held;
+    for (int n : {36, 43, 48}) held.silent(0.0, n);
+    held.note(0.05, 60, 90, 2.0);
+    held.cc(0.6, 64, 127);
+    const auto kick0 = renderDry({off[0], off[1], off[2], off[3]}, held, 1.2);
+    const auto kick1 = renderDry({{ParamId::NoiseDamper, 1}}, held, 1.2);
+    const double kick = rmsDb(diff(kick1, kick0), 0.6, 1.1) - note;
+    std::printf("  damper lift with held keys: %+.1f dB\n", kick);
+    CHECK(kick > -80 && kick < -20, "damper lift at %+.1f dB", kick);
+}
+
+// The rear duplex segment rings at about ratio x f0 and follows its parameter.
+static void testDuplex() {
+    std::printf("[duplex] rear string segment\n");
+    const int midi = 76, key = midi - 21;
+    Score s;
+    s.note(0.05, midi, 110, 1.5);
+    auto withDuplex = [&](float g, double* fd) {
+        Engine e;
+        dryRoom(e);
+        e.setParam(ParamId::Duplex, g);
+        e.prepare(kFs, 128);
+        if (fd) *fd = e.activeCoefficients().keys[key].duplex.freq;
+        std::vector<float> L, R;
+        render(e, s, 1.0, L, R);
+        return mono(L, R);
+    };
+    double fd = 0;
+    const auto x0 = withDuplex(0.0f, &fd);
+    const auto x1 = withDuplex(1.0f, nullptr);
+    const double f0 = 440.0 * std::pow(2.0, (midi - 69) / 12.0);
+    const double a0 = toneAmplitude(x0, kFs, fd, 0.3, 0.2), a1 = toneAmplitude(x1, kFs, fd, 0.3, 0.2);
+    const double rel = rmsDb(diff(x1, x0), 0.05, 0.6) - rmsDb(x0, 0.05, 0.6);
+    std::printf("  E5: duplex at %.0f Hz (%.2f f0), tone at fd %.1e -> %.1e, difference %+.1f dB\n", fd, fd / f0,
+                a0, a1, rel);
+    CHECK(fd / f0 > 2.8 && fd / f0 < 4.3, "duplex ratio %.2f", fd / f0);
+    CHECK(a1 > 1.4 * a0, "duplex parameter does not raise fd (%.2e -> %.2e)", a0, a1);
+    CHECK(rel > -50 && rel < -12, "duplex difference %+.1f dB", rel);
+}
+
 static void testDeterminism() {
     std::printf("[determinism] two renders are bit identical\n");
     std::vector<float> a, b, R;
@@ -540,7 +649,8 @@ int main(int argc, char** argv) {
         {"sympathetic", testSympathetic}, {"passivity", testPassivity},
         {"determinism", testDeterminism}, {"realtime", testNoAllocation},
         {"state", testStateAndParams},  {"subblock", testSubBlock},
-        {"output", testOutputChain},
+        {"output", testOutputChain},    {"noise", testActionNoise},
+        {"duplex", testDuplex},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

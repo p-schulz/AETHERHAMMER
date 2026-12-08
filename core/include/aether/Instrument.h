@@ -34,6 +34,9 @@ struct KeySpec {
     bool   hasDamper     = true;
     double damperT60     = 0.25;    // s, decay with damper fully on the string
     double unisonCents   = 0.6;     // base spread of unison detuning (scaled by Chorus Width)
+    // Rear duplex: free segment between bridge and hitch pin (0 = none).
+    double duplexRatio   = 0.0;     // segment fundamental / string fundamental (= L / L_duplex)
+    double duplexT60     = 0.5;     // s, felt and hitch-pin losses
 };
 
 struct BoardSpec {

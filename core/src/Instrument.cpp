@@ -71,6 +71,15 @@ InstrumentDesc makeConcertGrand() {
         s.hasDamper = true; // the damperless region is a runtime parameter
         s.damperT60 = interp({{0, 1.0}, {39, 0.3}, {69, 0.15}, {87, 0.15}}, k);
         s.unisonCents = 0.6;
+        // Rear duplex from the upper tenor up. Segments are tuned roughly to
+        // the twelfth in the tenor and to the double octave in the treble,
+        // with a deterministic per-key scatter of a few cents.
+        if (k >= 30) {
+            const double ratio = interp({{30, 3.0}, {55, 3.5}, {70, 4.0}, {87, 4.0}}, k, false);
+            const double scatter = std::sin(12.9898 * k) * 0.012; // +-20 cent, fixed
+            s.duplexRatio = ratio * (1.0 + scatter);
+            s.duplexT60 = interp({{30, 0.8}, {87, 0.3}}, k);
+        }
     }
     return d;
 }

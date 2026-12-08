@@ -88,8 +88,9 @@ public:
 
     // lowZ / hiX: per-zone low-band source and resistive bridge velocity,
     // caseX: excitation of the case resonators; all [.][kMaxSubBlock].
+    // caseDirect: broadband radiation of the case (action noises).
     void process(int n, const float (*lowZ)[kMaxSubBlock], const float (*hiX)[kMaxSubBlock], const float* caseX,
-                 bool roomOn, float width, float* outL, float* outR);
+                 const float* caseDirect, bool roomOn, float width, float* outL, float* outR);
 
 private:
     float micSample(const OutputCoeffs& c, int m, float* lpState) const;

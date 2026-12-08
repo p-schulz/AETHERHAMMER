@@ -16,6 +16,17 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr float kSleepEnergy = 1e-13f;   // (m/s)^2, about -130 dB re 1 m/s
 constexpr float kWakeVb = 3e-8f;         // m/s board velocity that wakes an undamped string
 constexpr float kWatchdogEnergy = 1e4f;  // (m/s)^2, anything above is a numerical blow-up
+// Action noise levels at parameter 1 (source units for case radiation, N for
+// forces). Set so that, at the default 0.5, key and key-bed noise sit about
+// 35-40 dB below a forte note; to be refined against recordings (M5).
+constexpr float kFingerAmp  = 1.2e-4f;
+constexpr float kKeybedAmp  = 3.6e-3f;
+constexpr float kBackAmp    = 3.0e-3f;
+constexpr float kThumpAmp   = 8.0e-3f;
+constexpr float kRumbleN    = 1.5f;
+constexpr float kKickN      = 0.3f;    // damper leaving the string
+constexpr float kDuplexRad  = 28.0f;   // duplex radiation share (see processSubBlock)
+constexpr float kFriction   = 0.15f;   // damper landing: force per (Z * string velocity)
 constexpr float kOutScale = 46.0f;       // bridge velocity (m/s) -> full scale (default ORTF 3 m, room on): C4 v127 ~ -9 dBFS
 
 // Flush denormals to zero for the duration of process().
@@ -118,6 +129,7 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
 
     output_.prepare(fs_);
     if (cs_->generation != 0) output_.setCoeffs(cs_->out, false);
+    noise_.prepare(fs_);
     reset();
 }
 
@@ -140,6 +152,8 @@ void Engine::reset() {
     std::memset(resRing_, 0, sizeof resRing_);
     std::memset(vbPeak_, 0, sizeof vbPeak_);
     output_.reset();
+    noise_.reset(0xAC7104ull);
+    samplesSinceSustain_ = 0;
     vbPos_ = 0;
     sustain_ = 0;
     outGainSmoothed_ = dbToLin(getParam(ParamId::OutputGain)) * kOutScale;
@@ -209,8 +223,20 @@ void Engine::applyEvent(const Event& e) {
         break;
     case EventType::Controller:
         if (e.data1 == 64) {
+            const float old = sustain_;
             sustain_ = e.data2 / 127.0f;
-            updateDamperTargets();
+            const float dt = std::max(0.002f, float(samplesSinceSustain_) / float(fs_));
+            const float rate = std::fabs(sustain_ - old) / dt; // pedal travel per second
+            samplesSinceSustain_ = 0;
+            const float np = getParam(ParamId::NoisePedal);
+            if (old < 0.5f && sustain_ >= 0.5f) {
+                noise_.trigger(ActionNoise::Type::PedalRumble, np * kRumbleN * std::min(1.0f, 0.2f + rate / 20.0f), 0);
+                noise_.trigger(ActionNoise::Type::PedalThump, np * kThumpAmp * 0.3f * std::min(1.0f, rate / 20.0f), 0);
+            } else if (old >= 0.5f && sustain_ < 0.5f && rate > 5.0f) {
+                // pedal springs back: the lyre and trapwork thump
+                noise_.trigger(ActionNoise::Type::PedalThump, np * kThumpAmp * std::min(1.0f, rate / 20.0f), 0);
+            }
+            updateDamperTargets(sustain_ > old);
         }
         break;
     case EventType::AllNotesOff:
@@ -243,6 +269,8 @@ void Engine::sleep(int key) {
         std::fill(std::begin(c.q2[i]), std::end(c.q2[i]), 0.0f);
     }
     c.vJ1 = c.vJ2 = c.Fh1 = 0;
+    for (int j = 0; j < kDuplexModes; ++j) c.dq1[j] = c.dq2[j] = 0;
+    c.dv1 = c.dv2 = 0;
     c.energy = 0;
     c.hammer.active = false;
     c.awake = false;
@@ -250,6 +278,7 @@ void Engine::sleep(int key) {
 
 void Engine::noteOn(int key, int velocity) {
     Chorus& c = chorus_[key];
+    const bool wasDamped = c.damper > 0.5f && cs_->keys[key].numStrings > 0;
     wake(key);
     c.keyDown = true;
     // The key travel lifts the damper well before the hammer arrives; the
@@ -270,6 +299,19 @@ void Engine::noteOn(int key, int velocity) {
     h.vh = vh;
     h.yh = -vh * flight;
     h.ys = 0;
+
+    // Action noises: finger on the key, key on the key bed, damper leaving
+    // the string (only if it was resting on it).
+    const float vel = std::clamp(velocity, 1, 127) / 127.0f;
+    const float nk = getParam(ParamId::NoiseKey);
+    noise_.trigger(ActionNoise::Type::Finger, nk * kFingerAmp * vel * vel, 0);
+    noise_.trigger(ActionNoise::Type::Keybed, nk * kKeybedAmp * vel * std::sqrt(vel),
+                   int((flight + 0.002) * fs_));
+    if (wasDamped) {
+        c.kickDelay = 0;
+        c.kickT = 0;
+        c.kickAmp = getParam(ParamId::NoiseDamper) * kKickN;
+    }
 }
 
 void Engine::noteOff(int key, int releaseVelocity) {
@@ -287,7 +329,7 @@ void Engine::keyDownSilent(int key) {
     updateDamperTargets();
 }
 
-void Engine::updateDamperTargets() {
+void Engine::updateDamperTargets(bool pedalLift) {
     const float range = getParam(ParamId::HalfPedalRange);
     const float pedalDamp = std::clamp(1.0f - (sustain_ - 0.1f) / range, 0.0f, 1.0f);
     const int damperless = int(getParam(ParamId::DamperlessFrom)); // piano key number 1..88, 89 = none
@@ -297,6 +339,17 @@ void Engine::updateDamperTargets() {
         if (k + 1 >= damperless) t = 0.0f;
         if (t != c.damperTarget) {
             if (c.damperRate <= 0) c.damperRate = float(1.0 / (0.02 * fs_));
+            // Pedal lifts all dampers, staggered by the lever geometry: every
+            // string gets a small kick (Eco skips this, it wakes every string).
+            if (pedalLift && c.damperTarget >= 0.5f && t < 0.5f && c.kickDelay < 0 &&
+                cs_->quality != Quality::Eco) {
+                const float amp = getParam(ParamId::NoiseDamper) * kKickN * 0.5f;
+                if (amp > 0) {
+                    c.kickDelay = int((0.002 + 0.013 * double(k) / kNumKeys) * fs_);
+                    c.kickT = 0;
+                    c.kickAmp = amp;
+                }
+            }
             c.damperTarget = t;
         }
     }
@@ -356,6 +409,9 @@ double Engine::hammerStep(Hammer& h, const HammerCoeffs& hc, double ysPred, doub
                 h.lastContactSamples = h.contactSamples;
                 h.lastPeakF = h.peakF;
                 h.statsDone = true;
+                h.released = true;
+                h.releaseV = h.vh;
+                h.releaseAt = -1;
             }
         }
         ++h.sinceContact;
@@ -370,11 +426,31 @@ double Engine::hammerStep(Hammer& h, const HammerCoeffs& hc, double ysPred, doub
 // Strings
 // ---------------------------------------------------------------------------
 
+namespace {
+// Rear duplex segment driven by the string's own share of the bridge
+// velocity (the board share would make the radiated duplex echo the
+// sub-block bus error of every sympathetic string); returns its force on the
+// bridge.
+inline float duplexStep(Engine::Chorus& c, const DuplexCoeffs& d, float vJ) {
+    float f = 0;
+    for (int j = 0; j < d.numModes; ++j) {
+        const float q = d.a1[j] * c.dq1[j] + d.a2[j] * c.dq2[j] + d.bv1[j] * c.dv1 + d.bv2[j] * c.dv2;
+        c.dq2[j] = c.dq1[j];
+        c.dq1[j] = q;
+        f += d.cB[j] * q;
+    }
+    c.dv2 = c.dv1;
+    c.dv1 = vJ;
+    return f;
+}
+} // namespace
+
 float Engine::readVb(int zone, int age) const {
     return vbRing_[zone][(vbPos_ - age) & (kVbRing - 1)];
 }
 
-void Engine::processWaveguide(int key, int n, float sympGain) {
+void Engine::processWaveguide(int key, int n, float sympGain, const float* extF, float duplexBridge,
+                              float duplexRad) {
     const KeyCoeffs& kc = cs_->keys[key];
     Chorus& c = chorus_[key];
     const int ns = kc.numStrings;
@@ -388,7 +464,9 @@ void Engine::processWaveguide(int key, int n, float sympGain) {
     const int zone = kc.zone;
     const int D = opt_.subBlock;
     float* zf = zoneF_[zone];
+    float* zr = zoneRad_[zone];
     Hammer& h = c.hammer;
+    const DuplexCoeffs& dpx = kc.duplex;
     float eAcc = 0;
 
     float b0[kMaxStringsPerKey], twoZ[kMaxStringsPerKey];
@@ -435,12 +513,17 @@ void Engine::processWaveguide(int key, int n, float sympGain) {
         const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = (yR * s2Zv + vb) * denom;
         zf[s] += s2Zv - sumZ * vJ;
+        if (dpx.numModes) {
+            const float fd = duplexStep(c, dpx, yR * s2Zv * denom);
+            zf[s] += duplexBridge * fd;
+            zr[s] += duplexRad * fd;
+        }
         for (int i = 0; i < ns; ++i) {
             c.buf[i][c.w[i]] = vJ - vplus[i];
             eAcc += vplus[i] * vplus[i];
         }
 
-        if (h.active) {
+        if (h.active || extF) {
             double v0 = 0;
             int idxN[kMaxStringsPerKey], idxF[kMaxStringsPerKey];
             for (int i = 0; i < ns; ++i) {
@@ -449,10 +532,15 @@ void Engine::processWaveguide(int key, int n, float sympGain) {
                 idxN[i] = a1; idxF[i] = a2;
                 v0 += double(kc.wg[i].weight) * (c.buf[i][a1] - c.buf[i][a2]);
             }
-            const double ysPred = h.ys + v0 / fs_;
-            const double F = hammerStep(h, kc.hammer, ysPred, compliance);
-            h.ys = ysPred + compliance * F;
-            if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = float(F);
+            double F = 0;
+            if (h.active) {
+                const double ysPred = h.ys + v0 / fs_;
+                F = hammerStep(h, kc.hammer, ysPred, compliance);
+                if (h.released && h.releaseAt < 0) h.releaseAt = s;
+                h.ys = ysPred + compliance * F;
+                if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = float(F);
+            }
+            if (extF) F += extF[s]; // damper kick / friction act near the strike point
             if (F != 0.0) {
                 for (int i = 0; i < ns; ++i) {
                     const float inj = float(kc.wg[i].weight * F * kc.wg[i].inv2Z);
@@ -468,7 +556,7 @@ void Engine::processWaveguide(int key, int n, float sympGain) {
     c.energy += alpha * (eAcc / float(n * ns) - c.energy);
 }
 
-void Engine::processModal(int key, int n, float sympGain) {
+void Engine::processModal(int key, int n, float sympGain, const float* extF, float duplexBridge, float duplexRad) {
     const KeyCoeffs& kc = cs_->keys[key];
     Chorus& c = chorus_[key];
     const int ns = kc.numStrings;
@@ -476,6 +564,7 @@ void Engine::processModal(int key, int n, float sympGain) {
     const int zone = kc.zone;
     const int D = opt_.subBlock;
     float* zf = zoneF_[zone];
+    float* zr = zoneRad_[zone];
     Hammer& h = c.hammer;
 
     if (c.damper != c.modalDamperApplied) {
@@ -530,8 +619,10 @@ void Engine::processModal(int key, int n, float sympGain) {
         float F = 0;
         if (h.active) {
             F = float(hammerStep(h, kc.hammer, ysPred, compliance));
+            if (h.released && h.releaseAt < 0) h.releaseAt = s;
             if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = F;
         }
+        if (extF) F += extF[s];
         // 3) correction, bridge force, state shift
         float FbSum = 0;
         for (int i = 0; i < ns; ++i) {
@@ -552,6 +643,11 @@ void Engine::processModal(int key, int n, float sympGain) {
         const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = yR * FbSum + vb;
         zf[s] += FbSum;
+        if (kc.duplex.numModes) {
+            const float fd = duplexStep(c, kc.duplex, yR * FbSum);
+            zf[s] += duplexBridge * fd;
+            zr[s] += duplexRad * fd;
+        }
         c.vJ2 = c.vJ1;
         c.vJ1 = vJ;
         c.Fh1 = F;
@@ -566,8 +662,34 @@ void Engine::processModal(int key, int n, float sympGain) {
 // Block processing
 // ---------------------------------------------------------------------------
 
+// String-side action noises of one key for the next n samples: the damper
+// kick (half-sine force when it leaves the string) and friction while it
+// lands (noise proportional to the string velocity).
+void Engine::prepareStringNoise(int key, int n, float* extF) {
+    Chorus& c = chorus_[key];
+    std::fill(extF, extF + n, 0.0f);
+    if (c.kickDelay >= 0) {
+        const int len = std::max(1, int(0.0015 * fs_));
+        for (int s = 0; s < n; ++s) {
+            if (c.kickDelay > 0) { --c.kickDelay; continue; }
+            extF[s] += c.kickAmp * std::sin(float(kPi) * float(c.kickT) / float(len));
+            if (++c.kickT >= len) { c.kickDelay = -1; break; }
+        }
+    }
+    if (c.damperTarget > c.damper && c.damper > 0.0f) {
+        const float nd = getParam(ParamId::NoiseDamper);
+        const float z = cs_->keys[key].sumZ;
+        const float amp = nd * kFriction * z * std::sqrt(std::max(0.0f, c.energy));
+        if (amp > 0)
+            for (int s = 0; s < n; ++s) extF[s] += amp * noise_.white();
+    }
+}
+
 void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
-    for (int z = 0; z < kNumZones; ++z) std::fill(zoneF_[z], zoneF_[z] + n, 0.0f);
+    for (int z = 0; z < kNumZones; ++z) {
+        std::fill(zoneF_[z], zoneF_[z] + n, 0.0f);
+        std::fill(zoneRad_[z], zoneRad_[z] + n, 0.0f);
+    }
 
     const float symp = getParam(ParamId::SympResonance);
     const float boardLevel = getParam(ParamId::BoardLevel);
@@ -597,6 +719,22 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
                                 (opt_.busMode == 2 ? resRing_[z][(vbPos_ - (D - s)) & (kVbRing - 1)] : 0.0f);
     }
 
+    // Action noises (case, board) for this sub-block
+    noise_.process(n, caseDirect_, caseNoiseX_, boardNoiseF_);
+    samplesSinceSustain_ = std::min(samplesSinceSustain_ + n, 1 << 30);
+    // Duplex: the physical bridge-motion drive (passive for gain <= 1) plus a
+    // radiation-only share for the transmission over the bridge pins and the
+    // string rest that the point junction leaves out.
+    const float duplexBridge = getParam(ParamId::Duplex);
+    const float duplexRad = kDuplexRad * duplexBridge;
+    const float hammerNoise = getParam(ParamId::NoiseHammer);
+
+    // Pending damper kicks wake their (possibly sleeping) strings.
+    for (int key = 0; key < kNumKeys; ++key) {
+        Chorus& c = chorus_[key];
+        if (c.kickDelay >= 0 && c.kickDelay < n && !c.awake) wake(key);
+    }
+
     // Strings
     for (int ai = 0; ai < numAwake_; ++ai) {
         const int key = awakeList_[ai];
@@ -607,9 +745,24 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
             if (c.damper < c.damperTarget) c.damper = std::min(c.damperTarget, c.damper + step);
             else c.damper = std::max(c.damperTarget, c.damper - step);
         }
-        if (cs_->keys[key].model == StringModel::Waveguide) processWaveguide(key, n, symp);
-        else processModal(key, n, symp);
+        const float* ext = nullptr;
+        prepareStringNoise(key, n, extF_);
+        if (c.kickDelay >= 0 || (c.damperTarget > c.damper && c.damper > 0.0f)) ext = extF_;
+        if (cs_->keys[key].model == StringModel::Waveguide) processWaveguide(key, n, symp, ext, duplexBridge, duplexRad);
+        else processModal(key, n, symp, ext, duplexBridge, duplexRad);
         c.awakeSamples += n;
+        // hammer falls into the back check
+        Hammer& h = c.hammer;
+        if (h.released) {
+            h.released = false;
+            const double v = std::fabs(h.releaseV);
+            // fall time, counted from the release sample; the noise pool has
+            // already rendered this sub-block, so the trigger is relative to
+            // the next one (the fall is always longer than a sub-block)
+            const int fall = int(std::clamp(0.008 / std::max(v, 1e-3), 0.005, 0.06) * fs_);
+            const int delay = std::max(0, fall - (n - std::max(0, h.releaseAt)));
+            noise_.trigger(ActionNoise::Type::BackCheck, hammerNoise * kBackAmp * float(std::min(1.0, v / 4.0)), delay);
+        }
     }
     // Sleeping strings still follow their damper target.
     // (cheap; keeps state consistent when they wake up)
@@ -621,7 +774,7 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
     float peak[kNumZones] = {0, 0, 0, 0};
     for (int s = 0; s < n; ++s) {
         float Fz[kNumZones];
-        for (int z = 0; z < kNumZones; ++z) Fz[z] = zoneF_[z][s];
+        for (int z = 0; z < kNumZones; ++z) Fz[z] = zoneF_[z][s] + boardNoiseF_[s];
         float vb[kNumZones] = {0, 0, 0, 0};
         float low[kNumZones] = {0, 0, 0, 0};
         for (int k = 0; k < K; ++k) {
@@ -642,13 +795,13 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
             resRing_[z][vbPos_] = opt_.busMode ? vb[z] - ziPred_[z][s] : 0.0f;
             peak[z] = std::max(peak[z], std::fabs(vb[z]));
             lowZ_[z][s] = boardLevel * low[z];
-            hiX_[z][s] = Fz[z] * bc.zoneYR[z]; // resistive bridge velocity (high band)
+            hiX_[z][s] = (Fz[z] + zoneRad_[z][s]) * bc.zoneYR[z]; // resistive bridge velocity (high band)
             vbSum += vb[z];
         }
-        caseX_[s] = caseCouple * vbSum;
+        caseX_[s] = caseCouple * vbSum + caseNoiseX_[s];
         vbPos_ = (vbPos_ + 1) & (kVbRing - 1);
     }
-    output_.process(n, lowZ_, hiX_, caseX_, getParam(ParamId::RoomOn) > 0.5f, width, tmpL_, tmpR_);
+    output_.process(n, lowZ_, hiX_, caseX_, caseDirect_, getParam(ParamId::RoomOn) > 0.5f, width, tmpL_, tmpR_);
     for (int s = 0; s < n; ++s) {
         outGainSmoothed_ += 0.001f * (targetGain - outGainSmoothed_);
         outL[start + s] = outGainSmoothed_ * tmpL_[s];
@@ -664,7 +817,7 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
         if (!(c.energy < kWatchdogEnergy)) { // catches NaN too
             ++watchdogResets_;
             remove = true;
-        } else if (opt_.sleepEnabled && !c.hammer.active && c.energy < kSleepEnergy &&
+        } else if (opt_.sleepEnabled && !c.hammer.active && c.kickDelay < 0 && c.energy < kSleepEnergy &&
                    c.awakeSamples > int(0.1 * fs_) &&
                    (c.damper >= 0.5f || symp * vbPeak_[cs_->keys[key].zone] <= kWakeVb)) {
             // Quiet, not struck, and not driven by the soundboard any more.

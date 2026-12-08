@@ -20,13 +20,27 @@ The first target is the Phosphor Machine host on a uConsole (Raspberry Pi CM4, D
 | Strings, A0–B5 | Digital waveguide:<br>• fractional delay with a Thiran allpass<br>• one-pole loss filter<br>• dispersion from 2–8 fitted biquad allpasses |
 | Strings, C6–C8 | Modal (up to 24 modes per string), coupled to the bridge through its velocity |
 | Unisons | Seeded detuning plus a shared bridge junction per chorus. This gives Weinreich two-stage decay. |
-| Soundboard | Orthotropic plate modes (low band) with 4 bridge zones, feeding back to all strings. Fixed high-band radiation. |
+| Soundboard | Orthotropic plate modes (low band) with 4 bridge zones, feeding back to all strings. High band: a parallel resonator bank (32/48/64 sections by quality) driven by the resistive bridge velocity of each zone. |
+| Bridge bus | Hybrid: strings see the board's exact zero-input response over each sub-block plus the delayed in-block residual. At 8 samples the error against a sample-exact reference is −34 dB (plain delay: −20 dB). |
+| Duplex scale | Rear string segment with 2 modes per key from C♯3 (key 30) up; length ratio 3.0–4.0 with ±1.2 % scatter, T60 0.8 → 0.3 s. Driven by the string's share of the bridge velocity. |
+| Action noises | Finger on key, key bed, back check, pedal thump and rumble, damper kick on lift (staggered by key) and damper friction on landing. Noises go into the case, the board or the strings, never straight to the output. |
+| Output chain | 4 board zones plus a case source with 6 modes. Lid (closed / half / open) as a mirror plane with rim diffraction and transmission, floor image, 4 microphone presets (Player, AB close, ORTF, Hall far), 3rd-order Lagrange path delays, first-order wall images and an 8/16-line Jot FDN with the level set from the diffuse-field ratio. |
 | Dampers and pedal | Continuous half pedal, release velocity controls damper speed, damperless treble, silently held keys |
 | Sympathetic resonance | Strings sleep and wake on energy thresholds. An undamped string wakes when the board drives it. |
-| Plugin | DPF wrapper:<br>• 28 parameters<br>• 5 programs<br>• versioned JSON state<br>• background coefficient design<br>• device config file |
-| Not implemented yet | • Duplex scale<br>• mechanical noises<br>• lid<br>• microphones<br>• room (FDN)<br>• high-band filter bank per zone<br>• multi-threading |
+| Plugin | DPF wrapper:<br>• 28 parameters, all implemented<br>• 5 programs<br>• versioned JSON state<br>• background coefficient design<br>• device config file |
+| Not implemented yet | • multi-threading |
 
-Parameters for features that do not exist yet are already present and keep their IDs. They currently have no effect, and their description says "Reserved".
+Programs:
+
+| Program | Lid | Microphones | Room |
+| --- | --- | --- | --- |
+| Concert Open | open | ORTF, 3 m | on, size 0.7, T 2.2 s |
+| Grand Half | half | ORTF, 3 m | on |
+| Grand Closed | closed | ORTF, 2.5 m | on, size 0.3, T 1.0 s |
+| Studio Close | open | AB close, 1 m, width 0.9 | off |
+| Eco Pi | open | ORTF, 3 m | off, quality Eco |
+
+Lid, microphone and room parameters trigger a redesign of the output chain only (5–8 ms; up to about 25 ms for a 6 s reverb). The audio thread crossfades to the new chain over 60 ms.
 
 ## Build
 
@@ -85,7 +99,7 @@ python3 tools/python/analyze.py partials c4.wav --midi 60 --t60
 
 ## Validation (tests/test_main.cpp)
 
-`aether-tests` runs these checks (146 in total). All pass on x86-64.
+`aether-tests` runs these checks (171 in total). All pass on x86-64. Physics tests run with the room and the action noises off.
 
 | Test | Criterion | Result |
 | --- | --- | --- |
@@ -98,6 +112,10 @@ python3 tools/python/analyze.py partials c4.wav --midi 60 --t60
 | determinism | Two renders are bit identical | passes |
 | realtime | No heap allocation inside `process()` (global operator new is counted) | 0 |
 | state | JSON round trip, coefficient hand-over | passes |
+| subblock | Hybrid bus at 8 and 16 samples against sample-exact coupling: error < −20 dB, f1 < 0.1 cent, decay < 1 %, sympathetic energy < 0.5 dB | 8: −34.0 dB, 16: −22.8 dB |
+| output | ORTF 1.5 → 6 m loses 8–16 dB; closed lid quieter and darker; measured T60 within 0.8–1.25× nominal; room-off tail < −20 dB; no click on lid change | −14.8 dB; −7.9 dB; 1.15 s / 3.24 s for 1 s / 3 s |
+| noise | Each noise relative to a forte C4 (parameter at 1.0): key + key bed, back check, damper landing, pedal press and release, damper lift with held keys. A pedal without noise is exactly silent. | −31, −36, −39, −28 / −50, −30 dB |
+| duplex | E5 duplex at 2.8–4.3 × f0, raised by the Duplex parameter, difference 12–50 dB below the note | 3.46 × f0, −37 dB |
 
 ## Performance
 
@@ -105,11 +123,13 @@ Measured with `aether-bench` on the development container: shared Intel Xeon at 
 
 | Quality | Typical (% of one core) | Worst case (% of one core) | Worst case, ns per sample |
 | --- | --- | --- | --- |
-| Eco | 6.3 | 12.4 | 2580 |
-| Standard | 6.4 | 14.2 | 2960 |
-| High | 6.9 | 19.5 | 4060 |
+| Eco | 7.8 | 14.1 | 2930 |
+| Standard | 7.6 | 16.3 | 3390 |
+| High | 8.6 | 20.8 | 4340 |
 
-The worst case at Standard is about 6.8k cycles per sample (the plan estimated 17.6k). The Cortex-A72 typically needs 2–3× as many cycles. Expected Standard worst case on the CM4 at 1.5 GHz: 45–65 % of one core, about 15 % of the 4-core budget. This is an estimate, not a measurement.
+Numbers include the full output chain (room on), duplex and action noises. The output chain costs about 200 ns per sample even when idle; duplex and noises add roughly 10 % in the typical scenario.
+
+The worst case at Standard is about 7.8k cycles per sample (the plan estimated 17.6k). The Cortex-A72 typically needs 2–3× as many cycles. Expected Standard worst case on the CM4 at 1.5 GHz: 50–75 % of one core, about 15–20 % of the 4-core budget. This is an estimate, not a measurement.
 
 Max block times on the container sometimes exceed 100 %. Those spikes come from the VM scheduler: they occur at random times, even in the idle scenario. p99 stays below 32 %.
 
@@ -117,16 +137,19 @@ Max block times on the container sometimes exceed 100 %. Those spikes come from 
 
 - **Dispersion uses biquad allpasses, not first-order cascades.** A cascade of identical first-order allpasses cannot match stiff-string group delay to within 1 cent over 20 partials; in the bass it was off by about 30 cents. Instead, 2–8 second-order sections (pole radius ≤ 0.99) are fitted by Levenberg-Marquardt, directly on the cents error of the full loop. The fit includes the integer delay and the Thiran coefficient that the loop will actually use. Seeded restarts keep the design deterministic. A fit worse than 0.3 cent gets more restarts.
 - **Design time.** A cold design of all 88 keys takes about 2.7 s on x86, likely 6–10 s on the CM4. The plugin designs on a control thread and outputs silence until the first set is ready. Later parameter changes reuse a process-wide memo and per-engine warm starts. Rebuild parameters are tuning, intonation, strike point, chorus width, stretch, string length and quality.
-- **Coupling delay.** Strings see the soundboard velocity of the previous sub-block (default 8 samples). This decouples strings from each other within a sub-block, so they can be processed in parallel. Stability needs passive string terminations (|loss filter| < 1) and a passive board admittance; the passivity test exercises exactly this. At 8 samples the delay is 0.17 ms, far below the board's mode periods.
+- **Bridge bus.** Strings are processed one sub-block at a time (default 8 samples), so they cannot see each other's forces inside it. At the start of each sub-block the engine predicts the board's zero-input response for the whole sub-block exactly from the modal state. The strings see that prediction plus the in-block residual (actual minus predicted) of the previous sub-block. Pure prediction drops the board's reaction to the current forces: it loses damping and is unstable from 16 samples on. A plain delay doubles the phase error. The hybrid keeps the passivity of the delay and the accuracy of the prediction. Stability still needs passive string terminations (|loss filter| < 1) and a passive board admittance; the passivity test exercises this. `EngineOptions::busMode` selects delayed (0), predicted (1) or hybrid (2, default).
+- **Output chain.** Each board zone radiates its low band from the plate modes (weighted per zone by mode shape and parity efficiency) and its high band from a resonator bank with fixed log-spaced poles. Bank sections have a home position on the board (Gaussian over the zones) and random signs, so the zones decorrelate above a few hundred Hz. Every source reaches every microphone on up to 3 paths: direct, lid (or rim diffraction and transmission when closed) and floor. Path gains include distance, mic pattern and a one-pole air/lid low-pass; delays use 3rd-order Lagrange interpolation, with the common delay removed (latency 0). The room adds 5 first-order wall images per mic from an omni room feed, then a Jot FDN with Hadamard mixing and first-order absorption. Its level comes from the diffuse-field ratio 16πT/(0.161V) times a pattern factor; the design simulates the FDN impulse response once to calibrate it.
+- **Duplex.** The rear segment between bridge and hitch pin is a 2-mode resonator per key with the string's tension and mass per length. Its physical reaction on the bridge (bridge share, gain = Duplex) is small: −54 dB at full setting. Real duplexes are louder because the bridge pin passes string motion across, which a point junction omits. A radiation-only share (28 × Duplex) goes to the high-band bank and not into the bus, so it cannot destabilise the coupling. The duplex is driven by the string's own share of the bridge velocity. Driving it with the board share made it radiate the sub-block bus error of every sympathetic string (error at D = 8 rose to −25 dB).
+- **Action noises.** A 32-voice pool of short noise bursts through fixed resonators: key bed (190/450/1100 Hz), back check (310/760/1800 Hz), pedal thump (70/140/260 Hz), finger (band-pass 2.5 kHz) and rumble (LP 110 Hz). Key, key bed and back check excite the case. Pedal thump and rumble push the board. Damper noises act on the strings: a 1.5 ms half-sine kick when a damper lifts (pedal lifts are staggered 2–15 ms across the keys, skipped at Eco) and friction noise proportional to the string velocity while it lands. The back-check trigger is sample-accurate, counted from the hammer release. At default settings (0.5) key noise sits about 37 dB below a forte C4.
 - **Sleeping strings.** Sleeping strings cost nothing. A string sleeps after 0.1 s awake once its energy falls below 1e-13 and the board is not driving it. Undamped sleeping strings wake when their zone's bridge velocity exceeds 3e-8 m/s, scaled by the sympathetic parameter.
 - **Coefficient hand-over.** A lock-free triple buffer passes coefficient sets from the control thread to the audio thread. Denormals are flushed via FPCR (aarch64) or MXCSR (x86) during `process()`.
-- **Output level.** C4 at velocity 127 peaks around −9 dBFS; a 10-key ff pedal cluster around −3.5 dBFS.
+- **Output level.** Default program (ORTF at 3 m, lid open, room on): `aether-render` scenario `c4` peaks at −19 dBFS, `velocities` at −9.7 dBFS, `pedal` at −5.5 dBFS.
 
 ## Open items
 
 1. Benchmark gate on the uConsole itself, including thermals, plus 10 minutes in Phosphor with xrun and allocation counters.
 2. Treble hammer brightness: from about C5 up, the spectral centroid barely grows with velocity (ff/pp ratio ≈ 1.0 at key 75). Hammer felt parameters need calibration against recordings; this is M5 calibration step 3.
-3. Duplex scale, mechanical noises, lid, microphones, FDN room, high-band filter bank.
+3. Calibration against recordings: action noise spectra and levels, duplex level, case modes, high-band envelope and microphone presets come from literature values and level targets. None is fitted to a reference instrument yet.
 4. Optional worker threads per string group (single-threaded by default).
 5. Phosphor host fix: check the program-change flag before the hidden-parameter filter, so MIDI program change reaches DPF's program parameter.
 6. The CLAP descriptor has no version string (a DPF TODO).

@@ -565,6 +565,34 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
             }
         }
         kc.sumZ = float(sumZ);
+
+        // Rear duplex segment (same tension and mass per length as the string).
+        kc.duplex = DuplexCoeffs{};
+        if (ks.duplexRatio > 0) {
+            const StringPhysics ph = deriveString(ks, fKey, p.lengthScale);
+            const double Ld = ph.length / ks.duplexRatio;
+            const double fd = fKey * ks.duplexRatio;
+            const double T = 1.0 / fs;
+            const double sg = 6.9078 / ks.duplexT60;
+            DuplexCoeffs& dc = kc.duplex;
+            for (int n = 1; n <= kDuplexModes; ++n) {
+                const double fn = n * fd;
+                if (fn > 0.45 * fs) break;
+                const double r = std::exp(-sg * T);
+                const double th = 2 * kPi * fn * T;
+                const double wd = 2 * kPi * fn;
+                const double sgnN = (n & 1) ? -1.0 : 1.0;
+                const double Gv = 2.0 * sgnN / (n * kPi);
+                const int j = dc.numModes++;
+                dc.a1[j] = float(2 * r * std::cos(th));
+                dc.a2[j] = float(-r * r);
+                dc.bv1[j] = float(T * Gv);
+                dc.bv2[j] = float(-T * Gv * r * (std::cos(th) + sg / wd * std::sin(th)));
+                // all strings of the chorus have their own segment
+                dc.cB[j] = float(-ns * ph.tension * (n * kPi / Ld) * sgnN);
+            }
+            dc.freq = float(fd);
+        }
     }
 
     // ---- Soundboard low band: orthotropic plate modes -------------------------
