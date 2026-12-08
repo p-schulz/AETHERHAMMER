@@ -292,6 +292,69 @@ static void testPassivity() {
     CHECK(energy.back() < energy.front(), "energy did not decay");
 }
 
+
+// Global bridge bus: error of the sub-block coupling against the sample-exact
+// reference (sub-block 1 with prediction), with the pedal down so that every
+// string is coupled through the soundboard.
+static void testSubBlock() {
+    std::printf("[subblock] bus coupling error vs. sample-exact reference\n");
+    struct Result { std::vector<float> x; double f1 = 0, rate = 0, symp = 0; };
+    const int chord[] = {36, 48, 55, 60, 64};
+    auto run = [&](int D, int mode) {
+        Engine e;
+        EngineOptions o;
+        o.subBlock = D;
+        o.busMode = mode;
+        e.prepare(kFs, 128, o);
+        Score s;
+        s.cc(0.0, 64, 127);
+        for (int n : chord) s.note(0.05, n, 100, 0.3);
+        std::vector<float> L, R;
+        render(e, s, 3.5, L, R);
+        Result r;
+        r.x = mono(L, R);
+        const double fNom = e.activeCoefficients().keys[15].f0[0];
+        const auto sp = spectrum(r.x, size_t(0.5 * kFs), size_t(3.0 * kFs), size_t(1) << 19, kFs);
+        r.f1 = sp.peakFreq(fNom * 0.98, fNom * 1.02);
+        const double a1 = toneAmplitude(r.x, kFs, r.f1, 1.0, 0.5), a2 = toneAmplitude(r.x, kFs, r.f1, 3.0, 0.5);
+        r.rate = 20 * std::log10(a1 / a2) / 2.0;
+        for (int k = 0; k < kNumKeys; ++k) {
+            bool struck = false;
+            for (int n : chord) struck |= (k == n - kFirstMidiNote);
+            if (!struck) r.symp += e.chorusEnergy(k);
+        }
+        return r;
+    };
+    const Result ref = run(1, 2);
+    std::printf("  reference: C2 f1 %.4f Hz, decay %.2f dB/s, sympathetic energy %.3e\n", ref.f1, ref.rate, ref.symp);
+    std::printf("  mode       D   error (dB)   f1 (cent)   decay (%%)   symp (dB)\n");
+    const char* names[] = {"delayed", "predicted", "hybrid"};
+    for (int mode : {2, 1, 0}) {
+        for (int D : {1, 2, 4, 8, 16, 32}) {
+            if (mode == 2 && D == 1) continue;
+            const Result r = run(D, mode);
+            double num = 0, den = 0;
+            for (size_t i = size_t(0.05 * kFs); i < r.x.size(); ++i) {
+                const double d = double(r.x[i]) - ref.x[i];
+                num += d * d;
+                den += double(ref.x[i]) * ref.x[i];
+            }
+            const double err = 10 * std::log10(num / den + 1e-30);
+            const double cents = 1200 * std::log2(r.f1 / ref.f1);
+            const double decay = 100 * (r.rate / ref.rate - 1);
+            const double symp = 10 * std::log10(r.symp / ref.symp);
+            std::printf("  %-9s %3d   %9.1f   %+9.3f   %+8.2f   %+8.2f\n", names[mode], D, err,
+                        cents, decay, symp);
+            if (mode == 2 && (D == 8 || D == 16)) {
+                CHECK(err < -20.0, "sub-block %d: error %.1f dB", D, err);
+                CHECK(std::fabs(cents) < 0.1, "sub-block %d: f1 shift %.3f cent", D, cents);
+                CHECK(std::fabs(decay) < 1.0, "sub-block %d: decay rate off by %.2f %%", D, decay);
+                CHECK(std::fabs(symp) < 0.5, "sub-block %d: sympathetic energy off by %.2f dB", D, symp);
+            }
+        }
+    }
+}
+
 static void testDeterminism() {
     std::printf("[determinism] two renders are bit identical\n");
     std::vector<float> a, b, R;
@@ -357,7 +420,7 @@ int main(int argc, char** argv) {
         {"hammer", testHammer},         {"unison", testTwoStageDecay},
         {"sympathetic", testSympathetic}, {"passivity", testPassivity},
         {"determinism", testDeterminism}, {"realtime", testNoAllocation},
-        {"state", testStateAndParams},
+        {"state", testStateAndParams},  {"subblock", testSubBlock},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

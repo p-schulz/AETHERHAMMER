@@ -132,6 +132,7 @@ void Engine::reset() {
     std::memset(boardS2_, 0, sizeof boardS2_);
     std::memset(boardV1_, 0, sizeof boardV1_);
     std::memset(vbRing_, 0, sizeof vbRing_);
+    std::memset(resRing_, 0, sizeof resRing_);
     std::memset(vbPeak_, 0, sizeof vbPeak_);
     std::memset(hpX1_, 0, sizeof hpX1_);
     std::memset(hpY1_, 0, sizeof hpY1_);
@@ -426,7 +427,7 @@ void Engine::processWaveguide(int key, int n, float sympGain) {
         }
         // Bridge junction: all strings of the chorus meet one node with a
         // resistive admittance plus the (delayed) soundboard velocity.
-        const float vb = sympGain * readVb(zone, D - s);
+        const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = (yR * s2Zv + vb) * denom;
         zf[s] += s2Zv - sumZ * vJ;
         for (int i = 0; i < ns; ++i) {
@@ -543,7 +544,7 @@ void Engine::processModal(int key, int n, float sympGain) {
             }
             FbSum += fb;
         }
-        const float vb = sympGain * readVb(zone, D - s);
+        const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = yR * FbSum + vb;
         zf[s] += FbSum;
         c.vJ2 = c.vJ1;
@@ -567,6 +568,29 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
     const float boardLevel = getParam(ParamId::BoardLevel);
     const float width = getParam(ParamId::StereoWidth);
     const float targetGain = dbToLin(getParam(ParamId::OutputGain)) * kOutScale;
+
+    // Bus prediction: zero-input response of every board mode over the
+    // sub-block. Exact for everything that happened before this sub-block.
+    if (opt_.busMode) {
+        const BoardCoeffs& bc = cs_->board;
+        const int D = opt_.subBlock;
+        for (int z = 0; z < kNumZones; ++z) std::fill(ziPred_[z], ziPred_[z] + n, 0.0f);
+        for (int k = 0; k < boardModesActive_; ++k) {
+            float s1 = boardS1_[k], s2 = boardS2_[k];
+            const float a1 = bc.a1[k], a2 = bc.a2[k];
+            const auto& ph = bc.phi[k];
+            for (int s = 0; s < n; ++s) {
+                const float v = s1;
+                s1 = -a1 * v + s2;
+                s2 = -a2 * v;
+                for (int z = 0; z < kNumZones; ++z) ziPred_[z][s] += ph[z] * v;
+            }
+        }
+        for (int z = 0; z < kNumZones; ++z)
+            for (int s = 0; s < n; ++s)
+                vbPred_[z][s] = ziPred_[z][s] +
+                                (opt_.busMode == 2 ? resRing_[z][(vbPos_ - (D - s)) & (kVbRing - 1)] : 0.0f);
+    }
 
     // Strings
     for (int ai = 0; ai < numAwake_; ++ai) {
@@ -613,6 +637,7 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
         }
         for (int z = 0; z < kNumZones; ++z) {
             vbRing_[z][vbPos_] = vb[z];
+            resRing_[z][vbPos_] = opt_.busMode ? vb[z] - ziPred_[z][s] : 0.0f;
             peak[z] = std::max(peak[z], std::fabs(vb[z]));
         }
         vbPos_ = (vbPos_ + 1) & (kVbRing - 1);

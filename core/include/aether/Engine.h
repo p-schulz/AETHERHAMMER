@@ -25,6 +25,12 @@ struct EngineOptions {
     int  modalFromKey = 64;     // keys >= this use modal strings (64 = C6)
     bool rigidBridge = false;   // test mode: strings terminate on a rigid bridge, no soundboard
     bool sleepEnabled = true;
+    // Global bridge bus (how strings see the soundboard velocity):
+    //  0 Delayed:   board velocity delayed by one sub-block.
+    //  1 Predicted: zero-input response of the board over the sub-block, exact
+    //               for all forces before it; in-block forces are dropped.
+    //  2 Hybrid:    predicted + the dropped in-block part, one sub-block late.
+    int busMode = 2;
     // Plugin use: prepare() does not design coefficients; process() outputs
     // silence until the control thread has published the first set.
     bool deferDesign = false;
@@ -174,6 +180,9 @@ private:
     int   vbPos_ = 0;           // next write index
     float vbPeak_[kNumZones]{}; // last sub-block peak, for waking sleeping strings
     float zoneF_[kNumZones][kMaxSubBlock]{};
+    float vbPred_[kNumZones][kMaxSubBlock]{}; // bus velocity seen by the strings in the current sub-block
+    float ziPred_[kNumZones][kMaxSubBlock]{};  // zero-input board velocity over the sub-block
+    float resRing_[kNumZones][kVbRing]{};      // actual - predicted board velocity (hybrid bus)
 
     // output radiation filters (per zone high band)
     float hpX1_[kNumZones]{}, hpY1_[kNumZones]{}, lpY1_[kNumZones]{};
