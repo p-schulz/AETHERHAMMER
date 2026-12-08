@@ -16,7 +16,7 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr float kSleepEnergy = 1e-13f;   // (m/s)^2, about -130 dB re 1 m/s
 constexpr float kWakeVb = 3e-8f;         // m/s board velocity that wakes an undamped string
 constexpr float kWatchdogEnergy = 1e4f;  // (m/s)^2, anything above is a numerical blow-up
-constexpr float kOutScale = 150.0f;      // bridge velocity (m/s) -> full scale, calibrated in M5
+constexpr float kOutScale = 36.0f;       // bridge velocity (m/s) -> full scale: C4 v127 ~ -9 dBFS, 10-key ff pedal cluster ~ -3.5 dBFS
 
 // Flush denormals to zero for the duration of process().
 struct DenormalGuard {

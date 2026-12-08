@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
         else { std::puts("usage: aether-bench [--fs HZ] [--seconds S] [--block N] [--subblock N] [--modal-from KEY] [--cpu-ghz G] [--scenario idle|typical|worst]"); return 0; }
     }
     std::printf("fs %.0f Hz, block %d, sub-block %d, modal from key %d, %.0f s per run\n", fs, block, subBlock, modalFrom, seconds);
-    std::printf("%-8s %-8s %9s %9s %10s %9s %8s%s\n", "quality", "scenario", "load %", "max blk %", "ns/sample", "strings", "resets",
+    std::printf("%-8s %-8s %9s %9s %9s %10s %9s %8s%s\n", "quality", "scenario", "load %", "p99 blk %", "max blk %", "ns/sample", "strings", "resets",
                 ghz > 0 ? "  cycles/sample" : "");
     const char* qn[] = {"eco", "standard", "high"};
     for (int q = 0; q < 3; ++q) {
@@ -79,6 +79,8 @@ int main(int argc, char** argv) {
             size_t ei = 0;
             double busy = 0, maxBlock = 0, strings = 0;
             int blocks = 0;
+            std::vector<double> times;
+            times.reserve(total / size_t(block) + 1);
             for (size_t pos = 0; pos + size_t(block) <= total; pos += size_t(block)) {
                 evs.clear();
                 while (ei < score.events.size() && size_t(score.events[ei].time * fs) < pos + size_t(block)) {
@@ -94,14 +96,18 @@ int main(int argc, char** argv) {
                 const double dt = std::chrono::duration<double>(t1 - t0).count();
                 busy += dt;
                 maxBlock = std::max(maxBlock, dt);
+                times.push_back(dt);
                 strings += eng.stats().awakeStrings;
                 ++blocks;
             }
             const double audio = blocks * double(block) / fs;
             const double load = 100.0 * busy / audio;
             const double maxLoad = 100.0 * maxBlock / (block / fs);
+            std::sort(times.begin(), times.end());
+            const double p99 = times.empty() ? 0.0 : times[std::min(times.size() - 1, size_t(0.99 * double(times.size())))];
+            const double p99Load = 100.0 * p99 / (block / fs);
             const double nsPerSample = 1e9 * busy / (blocks * double(block));
-            std::printf("%-8s %-8s %9.2f %9.2f %10.1f %9.1f %8d", qn[q], sc.c_str(), load, maxLoad, nsPerSample,
+            std::printf("%-8s %-8s %9.2f %9.2f %9.2f %10.1f %9.1f %8d", qn[q], sc.c_str(), load, p99Load, maxLoad, nsPerSample,
                         strings / std::max(1, blocks), eng.stats().watchdogResets);
             if (ghz > 0) std::printf("  %13.0f", nsPerSample * ghz);
             std::printf("\n");
