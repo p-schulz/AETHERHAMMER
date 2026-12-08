@@ -81,19 +81,21 @@ struct ProgramValue { ParamId id; float value; };
 struct Program { const char* name; ProgramValue values[8]; int count; };
 
 const Program kPrograms[] = {
-    {"Concert Open",  {{ParamId::Lid, 2}, {ParamId::MicPreset, 0}, {ParamId::MicDistance, 1.5f}, {ParamId::RoomOn, 1}}, 4},
-    {"Grand Half",    {{ParamId::Lid, 1}, {ParamId::MicPreset, 0}, {ParamId::MicDistance, 1.5f}, {ParamId::RoomOn, 1}}, 4},
-    {"Grand Closed",  {{ParamId::Lid, 0}, {ParamId::MicPreset, 0}, {ParamId::MicDistance, 1.5f}, {ParamId::RoomOn, 1}}, 4},
-    {"Studio Close",  {{ParamId::Lid, 2}, {ParamId::MicPreset, 1}, {ParamId::MicDistance, 0.4f}, {ParamId::RoomOn, 0},
+    {"Concert Open",  {{ParamId::Lid, 2}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 3.0f}, {ParamId::RoomOn, 1},
+                       {ParamId::RoomSize, 0.7f}, {ParamId::ReverbTime, 2.2f}}, 6},
+    {"Grand Half",    {{ParamId::Lid, 1}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 3.0f}, {ParamId::RoomOn, 1}}, 4},
+    {"Grand Closed",  {{ParamId::Lid, 0}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 2.5f}, {ParamId::RoomOn, 1},
+                       {ParamId::RoomSize, 0.3f}, {ParamId::ReverbTime, 1.0f}}, 6},
+    {"Studio Close",  {{ParamId::Lid, 2}, {ParamId::MicPreset, 1}, {ParamId::MicDistance, 1.0f}, {ParamId::RoomOn, 0},
                        {ParamId::StereoWidth, 0.9f}}, 5},
-    {"Eco Pi",        {{ParamId::Lid, 2}, {ParamId::MicPreset, 0}, {ParamId::MicDistance, 1.5f}, {ParamId::RoomOn, 0},
+    {"Eco Pi",        {{ParamId::Lid, 2}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 3.0f}, {ParamId::RoomOn, 0},
                        {ParamId::Quality, 0}}, 5},
 };
 constexpr int kNumPrograms = int(sizeof kPrograms / sizeof kPrograms[0]);
 
 ParameterEnumerationValue kQualityEnum[] = {{0.0f, "Eco"}, {1.0f, "Standard"}, {2.0f, "High"}};
 ParameterEnumerationValue kLidEnum[] = {{0.0f, "Closed"}, {1.0f, "Half"}, {2.0f, "Open"}};
-ParameterEnumerationValue kMicEnum[] = {{0.0f, "Concert"}, {1.0f, "Studio"}, {2.0f, "Player"}, {3.0f, "Room"}};
+ParameterEnumerationValue kMicEnum[] = {{0.0f, "Player"}, {1.0f, "AB Close"}, {2.0f, "ORTF"}, {3.0f, "Hall Far"}};
 ParameterEnumerationValue kOnOffEnum[] = {{0.0f, "Off"}, {1.0f, "On"}};
 
 } // namespace

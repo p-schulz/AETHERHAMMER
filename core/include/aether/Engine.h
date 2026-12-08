@@ -16,6 +16,7 @@
 #include "aether/Design.h"
 #include "aether/Events.h"
 #include "aether/Instrument.h"
+#include "aether/Output.h"
 #include "aether/Params.h"
 
 namespace aether {
@@ -142,7 +143,7 @@ private:
     void processModal(int key, int n, float sympGain);
     double hammerStep(Hammer& h, const HammerCoeffs& hc, double ysPred, double compliance);
     void swapCoefficientsIfReady();
-    void onCoefficientsChanged();
+    void onCoefficientsChanged(bool crossfade);
     DesignParams designParamsFromCurrent() const;
     float readVb(int zone, int age) const;
 
@@ -184,9 +185,12 @@ private:
     float ziPred_[kNumZones][kMaxSubBlock]{};  // zero-input board velocity over the sub-block
     float resRing_[kNumZones][kVbRing]{};      // actual - predicted board velocity (hybrid bus)
 
-    // output radiation filters (per zone high band)
-    float hpX1_[kNumZones]{}, hpY1_[kNumZones]{}, lpY1_[kNumZones]{};
-    float hpA_ = 0, lpA_ = 0;
+    // radiation, case, microphones, room
+    OutputStage output_;
+    float lowZ_[kNumZones][kMaxSubBlock]{};
+    float hiX_[kNumZones][kMaxSubBlock]{};
+    float caseX_[kMaxSubBlock]{};
+    float tmpL_[kMaxSubBlock]{}, tmpR_[kMaxSubBlock]{};
     float outGainSmoothed_ = 1;
 
     // pedals

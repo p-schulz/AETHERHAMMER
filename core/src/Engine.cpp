@@ -16,7 +16,7 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr float kSleepEnergy = 1e-13f;   // (m/s)^2, about -130 dB re 1 m/s
 constexpr float kWakeVb = 3e-8f;         // m/s board velocity that wakes an undamped string
 constexpr float kWatchdogEnergy = 1e4f;  // (m/s)^2, anything above is a numerical blow-up
-constexpr float kOutScale = 36.0f;       // bridge velocity (m/s) -> full scale: C4 v127 ~ -9 dBFS, 10-key ff pedal cluster ~ -3.5 dBFS
+constexpr float kOutScale = 46.0f;       // bridge velocity (m/s) -> full scale (default ORTF 3 m, room on): C4 v127 ~ -9 dBFS
 
 // Flush denormals to zero for the duration of process().
 struct DenormalGuard {
@@ -66,6 +66,11 @@ DesignParams Engine::designParamsFromCurrent() const {
     p.intonation[2] = getParam(ParamId::IntonationTreble);
     p.modalFromKey = opt_.modalFromKey;
     p.rigidBridge = opt_.rigidBridge;
+    p.lid = int(getParam(ParamId::Lid));
+    p.micPreset = int(getParam(ParamId::MicPreset));
+    p.micDistance = getParam(ParamId::MicDistance);
+    p.roomSize = getParam(ParamId::RoomSize);
+    p.reverbTime = getParam(ParamId::ReverbTime);
     return p;
 }
 
@@ -111,8 +116,8 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
     cs_ = slots_[audioSlot_].get();
     boardModesActive_ = cs_->board.numModes;
 
-    hpA_ = float(std::exp(-2 * kPi * 250.0 / fs_));
-    lpA_ = float(std::exp(-2 * kPi * 7000.0 / fs_));
+    output_.prepare(fs_);
+    if (cs_->generation != 0) output_.setCoeffs(cs_->out, false);
     reset();
 }
 
@@ -134,9 +139,7 @@ void Engine::reset() {
     std::memset(vbRing_, 0, sizeof vbRing_);
     std::memset(resRing_, 0, sizeof resRing_);
     std::memset(vbPeak_, 0, sizeof vbPeak_);
-    std::memset(hpX1_, 0, sizeof hpX1_);
-    std::memset(hpY1_, 0, sizeof hpY1_);
-    std::memset(lpY1_, 0, sizeof lpY1_);
+    output_.reset();
     vbPos_ = 0;
     sustain_ = 0;
     outGainSmoothed_ = dbToLin(getParam(ParamId::OutputGain)) * kOutScale;
@@ -169,13 +172,15 @@ bool Engine::updateCoefficients() {
 
 void Engine::swapCoefficientsIfReady() {
     if (!(middleSlot_.load(std::memory_order_acquire) & kNewFlag)) return;
+    const bool wasReady = cs_ && cs_->generation != 0;
     audioSlot_ = middleSlot_.exchange(audioSlot_, std::memory_order_acq_rel) & 3;
     cs_ = slots_[audioSlot_].get();
-    onCoefficientsChanged();
+    onCoefficientsChanged(wasReady);
 }
 
-void Engine::onCoefficientsChanged() {
+void Engine::onCoefficientsChanged(bool crossfade) {
     for (auto& c : chorus_) c.modalDamperApplied = -1.0f;
+    output_.setCoeffs(cs_->out, crossfade); // copies (~10 KB), no allocation
     if (cs_->board.numModes != boardModesActive_) {
         std::memset(boardS1_, 0, sizeof boardS1_);
         std::memset(boardS2_, 0, sizeof boardS2_);
@@ -609,56 +614,45 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
     // Sleeping strings still follow their damper target.
     // (cheap; keeps state consistent when they wake up)
 
-    // Soundboard (low band, modal) + radiation
+    // Soundboard (low band, modal); radiation sources for the output stage
     const BoardCoeffs& bc = cs_->board;
     const int K = boardModesActive_;
-    float gL[kNumZones], gR[kNumZones];
-    for (int z = 0; z < kNumZones; ++z) {
-        const double pan = width * desc_.board.zonePan[z];
-        gL[z] = float(std::cos((pan + 1) * kPi * 0.25));
-        gR[z] = float(std::sin((pan + 1) * kPi * 0.25));
-    }
-    const float wL = 0.5f * (1 + width), wR = 0.5f * (1 - width); // board modes: width blend
+    const float caseCouple = cs_->out.caseFromBoard;
     float peak[kNumZones] = {0, 0, 0, 0};
     for (int s = 0; s < n; ++s) {
         float Fz[kNumZones];
         for (int z = 0; z < kNumZones; ++z) Fz[z] = zoneF_[z][s];
         float vb[kNumZones] = {0, 0, 0, 0};
-        float lowL = 0, lowR = 0;
+        float low[kNumZones] = {0, 0, 0, 0};
         for (int k = 0; k < K; ++k) {
             const auto& ph = bc.phi[k];
+            const auto& lw = bc.lowW[k];
             const float Fk = ph[0] * Fz[0] + ph[1] * Fz[1] + ph[2] * Fz[2] + ph[3] * Fz[3];
             const float v = bc.b0[k] * Fk + boardS1_[k];
             boardS1_[k] = -bc.a1[k] * v + boardS2_[k];
             boardS2_[k] = -bc.b0[k] * Fk - bc.a2[k] * v;
-            for (int z = 0; z < kNumZones; ++z) vb[z] += ph[z] * v;
-            lowL += bc.radL[k] * v;
-            lowR += bc.radR[k] * v;
+            for (int z = 0; z < kNumZones; ++z) {
+                vb[z] += ph[z] * v;
+                low[z] += lw[z] * v;
+            }
         }
+        float vbSum = 0;
         for (int z = 0; z < kNumZones; ++z) {
             vbRing_[z][vbPos_] = vb[z];
             resRing_[z][vbPos_] = opt_.busMode ? vb[z] - ziPred_[z][s] : 0.0f;
             peak[z] = std::max(peak[z], std::fabs(vb[z]));
+            lowZ_[z][s] = boardLevel * low[z];
+            hiX_[z][s] = Fz[z] * bc.zoneYR[z]; // resistive bridge velocity (high band)
+            vbSum += vb[z];
         }
+        caseX_[s] = caseCouple * vbSum;
         vbPos_ = (vbPos_ + 1) & (kVbRing - 1);
-
-        // High band: resistive bridge velocity per zone, band limited.
-        float hiL = 0, hiR = 0;
-        for (int z = 0; z < kNumZones; ++z) {
-            const float x = Fz[z] * bc.zoneYR[z];
-            const float hp = hpA_ * (hpY1_[z] + x - hpX1_[z]);
-            hpX1_[z] = x;
-            hpY1_[z] = hp;
-            lpY1_[z] = hp + lpA_ * (lpY1_[z] - hp);
-            hiL += gL[z] * lpY1_[z];
-            hiR += gR[z] * lpY1_[z];
-        }
+    }
+    output_.process(n, lowZ_, hiX_, caseX_, getParam(ParamId::RoomOn) > 0.5f, width, tmpL_, tmpR_);
+    for (int s = 0; s < n; ++s) {
         outGainSmoothed_ += 0.001f * (targetGain - outGainSmoothed_);
-        const float lo = boardLevel;
-        const float L = hiL + lo * (wL * lowL + wR * lowR);
-        const float R = hiR + lo * (wL * lowR + wR * lowL);
-        outL[start + s] = outGainSmoothed_ * L;
-        outR[start + s] = outGainSmoothed_ * R;
+        outL[start + s] = outGainSmoothed_ * tmpL_[s];
+        outR[start + s] = outGainSmoothed_ * tmpR_[s];
     }
     for (int z = 0; z < kNumZones; ++z) vbPeak_[z] = peak[z];
 

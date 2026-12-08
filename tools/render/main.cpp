@@ -86,6 +86,23 @@ int main(int argc, char** argv) {
         }
         std::printf("board modes: %d (%.1f .. %.1f Hz)\n", cs.board.numModes, cs.board.freq[0],
                     cs.board.numModes ? cs.board.freq[cs.board.numModes - 1] : 0.0f);
+        const OutputCoeffs& oc = cs.out;
+        std::printf("output: %d bank sections, %d mics, common delay %.2f ms, room %.0f m^3, critical distance %.2f m, "
+                    "FDN %d lines\n", oc.numSections, oc.numMics, oc.commonDelayMs, oc.roomVolume, oc.criticalDistance,
+                    oc.fdnLines);
+        static const char* srcName[] = {"zone0", "zone1", "zone2", "zone3", "case"};
+        for (int m = 0; m < oc.numMics; ++m) {
+            std::printf("  mic %d paths:", m);
+            for (int i = 0; i < oc.numPaths[m]; ++i) {
+                const MicPath& p = oc.paths[m][i];
+                std::printf(" [%s %.2fms g%+.3f%s]", srcName[p.src], 1000.0 * (p.idelay - 1) / fs, p.gain,
+                            p.lpA > 0 ? " lp" : "");
+            }
+            std::printf("\n  mic %d early reflections:", m);
+            for (int t = 0; t < kNumErTaps; ++t)
+                std::printf(" %.1fms/%.3f", 1000.0 * oc.erDelay[m][t] / fs, oc.erGain[m][t]);
+            std::printf("\n");
+        }
         return 0;
     }
 

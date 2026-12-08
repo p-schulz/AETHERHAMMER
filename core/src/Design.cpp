@@ -600,19 +600,20 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
         bc.a1[i] = float((2 * w * w - 2 * Kb * Kb) / a0);
         bc.a2[i] = float((Kb * Kb - 2 * sg * Kb + w * w) / a0);
         bc.freq[i] = float(f);
-        double e2 = 0, panAcc = 0;
+        double e2 = 0;
         for (int z = 0; z < kNumZones; ++z) {
             const double ph = std::sin(md.a * kPi * b.zoneX[z]) * std::sin(md.bb * kPi * b.zoneY[z]);
             bc.phi[i][z] = float(ph);
             e2 += ph * ph;
-            panAcc += ph * ph * b.zonePan[z];
         }
+        // Radiation efficiency below coincidence: odd-odd modes act as
+        // monopoles, the others as dipoles/quadrupoles. Each mode radiates
+        // from the zones in proportion to its shape energy there.
         const bool oddA = md.a & 1, oddB = md.bb & 1;
         const double eff = (oddA && oddB) ? 1.0 : ((oddA || oddB) ? 0.3 : 0.1);
         const double rad = eff / double(md.a * md.bb);
-        const double pan = e2 > 0 ? clampd(0.6 * panAcc / e2, -1, 1) : 0.0;
-        bc.radL[i] = float(rad * std::cos((pan + 1) * kPi * 0.25));
-        bc.radR[i] = float(rad * std::sin((pan + 1) * kPi * 0.25));
+        for (int z = 0; z < kNumZones; ++z)
+            bc.lowW[i][z] = float(e2 > 0 ? rad * double(bc.phi[i][z]) * bc.phi[i][z] / e2 : 0.0);
     }
     for (int z = 0; z < kNumZones; ++z) {
         double s = 0; int c = 0;
@@ -620,6 +621,17 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
             if (d.keys[k].zone == z) { s += 1.0 / d.keys[k].bridgeImpedance; ++c; }
         bc.zoneYR[z] = float(c ? s / c : 0.0);
     }
+
+    // ---- Radiation, case, lid, microphones, room ----------------------------
+    OutputDesignParams op;
+    op.fs = fs;
+    op.quality = p.quality;
+    op.lid = p.lid;
+    op.micPreset = p.micPreset;
+    op.micDistance = p.micDistance;
+    op.roomSize = p.roomSize;
+    op.reverbTime = p.reverbTime;
+    designOutput(d, op, out.out);
 }
 
 } // namespace aether

@@ -4,6 +4,8 @@ add_library(aether_core STATIC
   src/Design.cpp
   src/Engine.cpp
   src/State.cpp
+  src/Output.cpp
+  src/OutputDesign.cpp
 )
 target_include_directories(aether_core PUBLIC include)
 # The DSP core must stay free of framework dependencies.

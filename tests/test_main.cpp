@@ -60,6 +60,9 @@ static std::vector<float> mono(const std::vector<float>& L, const std::vector<fl
     return m;
 }
 
+// Physics measurements look at the instrument, not at the hall.
+static void dryRoom(Engine& e) { e.setParam(ParamId::RoomOn, 0.0f); }
+
 // ---- tests ---------------------------------------------------------------
 
 // Partial frequencies against f_n = n f0 sqrt(1 + B n^2) (rigid bridge, unison 0).
@@ -68,6 +71,7 @@ static void testPartials() {
     {
         // Design level: dispersion fit error of every waveguide key (Standard).
         Engine e;
+        dryRoom(e);
         e.prepare(kFs, 128);
         double worst = 0;
         int worstKey = -1;
@@ -81,6 +85,7 @@ static void testPartials() {
     }
     for (int key : {0, 15, 27, 39, 48, 55, 60, 63, 70, 80}) {
         Engine e;
+        dryRoom(e);
         e.setParam(ParamId::ChorusWidth, 0.0f);
         EngineOptions o;
         o.rigidBridge = true;
@@ -121,6 +126,7 @@ static void testDecay() {
     std::printf("[decay] T60 per partial vs. specification\n");
     for (int key : {15, 39, 51, 70}) {
         Engine e;
+        dryRoom(e);
         e.setParam(ParamId::ChorusWidth, 0.0f);
         EngineOptions o;
         o.rigidBridge = true;
@@ -157,6 +163,7 @@ static void testHammer() {
         double prevMs = 1e9, prevF = 0, prevC = 0, firstC = 0;
         for (int vel : {20, 50, 80, 110, 127}) {
             Engine e;
+        dryRoom(e);
             e.setParam(ParamId::BoardLevel, 0.0f); // brightness of the string/bridge signal only
             e.prepare(kFs, 128);
             Score s;
@@ -197,6 +204,7 @@ static void testTwoStageDecay() {
     std::printf("[unison] two-stage decay from bridge coupling\n");
     for (int key : {39, 75}) {
         Engine e;
+        dryRoom(e);
         e.setParam(ParamId::ChorusWidth, 0.3f);
         e.prepare(kFs, 128);
         const double f0 = e.activeCoefficients().keys[key].f0[0];
@@ -355,6 +363,117 @@ static void testSubBlock() {
     }
 }
 
+// Radiation, lid, microphones and room.
+static double rmsDb(const std::vector<float>& x, double t0, double t1) {
+    double e = 0;
+    const size_t a = size_t(t0 * kFs), b = std::min(x.size(), size_t(t1 * kFs));
+    for (size_t i = a; i < b; ++i) e += double(x[i]) * x[i];
+    return 10 * std::log10(e / double(std::max<size_t>(1, b - a)) + 1e-30);
+}
+
+static void testOutputChain() {
+    std::printf("[output] lid, microphones, room\n");
+    auto renderWith = [](std::initializer_list<std::pair<ParamId, float>> ps, const Score& s, double secs) {
+        Engine e;
+        for (auto& p : ps) e.setParam(p.first, p.second);
+        e.prepare(kFs, 128);
+        std::vector<float> L, R;
+        render(e, s, secs, L, R);
+        return mono(L, R);
+    };
+    Score chord;
+    for (int n : {48, 55, 60, 64, 67}) chord.note(0.05, n, 100, 0.8);
+
+    // distance law (no room): 1.5 m -> 6 m should lose about 12 dB
+    {
+        const auto nearX = renderWith({{ParamId::RoomOn, 0}, {ParamId::MicDistance, 1.5f}}, chord, 1.0);
+        const auto farX = renderWith({{ParamId::RoomOn, 0}, {ParamId::MicDistance, 6.0f}}, chord, 1.0);
+        const double d = rmsDb(farX, 0.1, 0.9) - rmsDb(nearX, 0.1, 0.9);
+        std::printf("  ORTF 1.5 m -> 6 m: %+.1f dB (1/r: -12.0 dB)\n", d);
+        CHECK(d < -8.0 && d > -16.0, "distance law: %+.1f dB", d);
+    }
+    // lid: closed is quieter and darker than open
+    {
+        const auto open = renderWith({{ParamId::RoomOn, 0}, {ParamId::Lid, 2}}, chord, 1.0);
+        const auto closed = renderWith({{ParamId::RoomOn, 0}, {ParamId::Lid, 0}}, chord, 1.0);
+        const double dl = rmsDb(closed, 0.1, 0.9) - rmsDb(open, 0.1, 0.9);
+        const double c0 = spectralCentroid(open, size_t(0.1 * kFs), size_t(0.8 * kFs), kFs);
+        const double c1 = spectralCentroid(closed, size_t(0.1 * kFs), size_t(0.8 * kFs), kFs);
+        std::printf("  lid closed vs open: %+.1f dB, centroid %.0f -> %.0f Hz\n", dl, c0, c1);
+        CHECK(dl < -3.0, "closed lid only %+.1f dB", dl);
+        CHECK(c1 < c0, "closed lid not darker");
+    }
+    // reverberation time of the room tail after short treble notes
+    for (float T : {1.0f, 3.0f}) {
+        Score s;
+        for (int n : {79, 84, 88}) s.note(0.05, n, 110, 0.15);
+        const auto x = renderWith({{ParamId::ReverbTime, T}, {ParamId::MicDistance, 6.0f}}, s, 0.6 + 2.0 * T);
+        // Schroeder integral from 0.5 s on (strings damped by then)
+        const size_t a = size_t(0.5 * kFs);
+        std::vector<double> edc(x.size() - a);
+        double acc = 0;
+        for (size_t i = x.size(); i-- > a;) { acc += double(x[i]) * x[i]; edc[i - a] = acc; }
+        double t5 = -1, t25 = -1;
+        for (size_t i = 0; i < edc.size(); ++i) {
+            const double db = 10 * std::log10(edc[i] / edc[0]);
+            if (t5 < 0 && db < -5) t5 = double(i) / kFs;
+            if (t25 < 0 && db < -25) { t25 = double(i) / kFs; break; }
+        }
+        const double t60 = t25 > t5 && t5 >= 0 ? 3.0 * (t25 - t5) : 0.0;
+        std::printf("  reverb time %.1f s: measured T60 %.2f s\n", T, t60);
+        CHECK(t60 > 0.8 * T && t60 < 1.25 * T, "room T60 %.2f s for %.1f s", t60, T);
+    }
+    // switching the room off removes the tail
+    {
+        Score s;
+        s.note(0.05, 84, 110, 0.15);
+        const auto wet = renderWith({}, s, 1.5);
+        const auto dry = renderWith({{ParamId::RoomOn, 0}}, s, 1.5);
+        const double d = rmsDb(dry, 0.8, 1.4) - rmsDb(wet, 0.8, 1.4);
+        std::printf("  tail 0.8-1.4 s, room off vs on: %+.1f dB\n", d);
+        CHECK(d < -20.0, "room off still leaves a tail (%+.1f dB)", d);
+    }
+    // a lid change while a note sounds crossfades without a click
+    {
+        Engine e;
+        e.setParam(ParamId::RoomOn, 0.0f);
+        e.prepare(kFs, 128);
+        Score s;
+        s.note(0.02, 45, 110, 2.0);
+        std::vector<float> L, R;
+        const int block = 128;
+        std::vector<float> bl(block), br(block);
+        std::vector<Event> evs;
+        size_t ei = 0;
+        s.sort();
+        for (size_t pos = 0; pos < size_t(1.2 * kFs); pos += block) {
+            if (pos == size_t(0.6 * kFs) / block * block) {
+                e.setParam(ParamId::Lid, 0.0f);
+                e.updateCoefficients();
+            }
+            evs.clear();
+            while (ei < s.events.size() && size_t(s.events[ei].time * kFs) < pos + block) {
+                Event ev = s.events[ei].ev;
+                const size_t at = size_t(s.events[ei].time * kFs);
+                ev.frame = uint32_t(at > pos ? at - pos : 0);
+                evs.push_back(ev);
+                ++ei;
+            }
+            e.process(bl.data(), br.data(), block, evs.data(), int(evs.size()));
+            L.insert(L.end(), bl.begin(), bl.end());
+        }
+        auto maxJump = [&](double t0, double t1) {
+            double m = 0;
+            for (size_t i = size_t(t0 * kFs) + 2; i < size_t(t1 * kFs); ++i)
+                m = std::max(m, std::fabs(double(L[i]) - 2.0 * L[i - 1] + L[i - 2]));
+            return m;
+        };
+        const double before = maxJump(0.45, 0.59), during = maxJump(0.59, 0.70);
+        std::printf("  lid change during a note: max 2nd difference %.2e (before %.2e)\n", during, before);
+        CHECK(during < 2.0 * before, "click at lid change (%.2e vs %.2e)", during, before);
+    }
+}
+
 static void testDeterminism() {
     std::printf("[determinism] two renders are bit identical\n");
     std::vector<float> a, b, R;
@@ -421,6 +540,7 @@ int main(int argc, char** argv) {
         {"sympathetic", testSympathetic}, {"passivity", testPassivity},
         {"determinism", testDeterminism}, {"realtime", testNoAllocation},
         {"state", testStateAndParams},  {"subblock", testSubBlock},
+        {"output", testOutputChain},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();
