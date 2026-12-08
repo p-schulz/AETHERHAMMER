@@ -1,0 +1,43 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "plugin",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/plugin",
+      "cacheVariables": { "AETHER_BUILD_PLUGIN": "ON" }
+    },
+    {
+      "name": "uconsole",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/uconsole",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-aarch64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AETHER_CPU": "cortex-a72",
+        "AETHER_BUILD_PLUGIN": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release",  "configurePreset": "release" },
+    { "name": "debug",    "configurePreset": "debug" },
+    { "name": "plugin",   "configurePreset": "plugin" },
+    { "name": "uconsole", "configurePreset": "uconsole" }
+  ],
+  "testPresets": [
+    { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } }
+  ]
+}
