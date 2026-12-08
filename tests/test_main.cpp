@@ -65,7 +65,21 @@ static std::vector<float> mono(const std::vector<float>& L, const std::vector<fl
 // Partial frequencies against f_n = n f0 sqrt(1 + B n^2) (rigid bridge, unison 0).
 static void testPartials() {
     std::printf("[partials] stiff-string partials vs. theory\n");
-    for (int key : {0, 15, 27, 39, 48, 60, 63, 70, 80}) {
+    {
+        // Design level: dispersion fit error of every waveguide key (Standard).
+        Engine e;
+        e.prepare(kFs, 128);
+        double worst = 0;
+        int worstKey = -1;
+        for (int k = 0; k < kNumKeys; ++k) {
+            const KeyCoeffs& kc = e.activeCoefficients().keys[k];
+            if (kc.model != StringModel::Waveguide) continue;
+            if (kc.dispRmsCents > worst) { worst = kc.dispRmsCents; worstKey = k; }
+        }
+        std::printf("  dispersion fit: worst rms %.3f c (key %d)\n", worst, worstKey);
+        CHECK(worst < 1.0, "dispersion fit rms %.3f c at key %d", worst, worstKey);
+    }
+    for (int key : {0, 15, 27, 39, 48, 55, 60, 63, 70, 80}) {
         Engine e;
         e.setParam(ParamId::ChorusWidth, 0.0f);
         EngineOptions o;

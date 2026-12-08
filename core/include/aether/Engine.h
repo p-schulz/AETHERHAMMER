@@ -25,6 +25,9 @@ struct EngineOptions {
     int  modalFromKey = 64;     // keys >= this use modal strings (64 = C6)
     bool rigidBridge = false;   // test mode: strings terminate on a rigid bridge, no soundboard
     bool sleepEnabled = true;
+    // Plugin use: prepare() does not design coefficients; process() outputs
+    // silence until the control thread has published the first set.
+    bool deferDesign = false;
 };
 
 struct EngineStats {
@@ -53,12 +56,14 @@ public:
     void  setParam(ParamId id, float value);
     float getParam(ParamId id) const;
     bool  coefficientsDirty() const { return dirty_.load(std::memory_order_acquire); }
+    bool  ready() const { return cs_ != nullptr && cs_->generation != 0; }
 
     // Control thread. Returns true if a new set was published.
     bool updateCoefficients();
 
-    // State (versioned JSON).
-    std::string getState() const;
+    // State (versioned JSON). paramValues (kNumParams entries) overrides the
+    // stored values, e.g. to save requested rather than device-capped values.
+    std::string getState(const float* paramValues = nullptr) const;
     bool setState(const std::string& json);
 
     // Introspection (tests, tools; read from the audio thread's view, not synchronized).

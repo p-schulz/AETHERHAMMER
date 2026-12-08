@@ -63,13 +63,13 @@ struct Cursor {
 };
 } // namespace
 
-std::string Engine::getState() const {
+std::string Engine::getState(const float* paramValues) const {
     std::string out = "{\"format\":\"aetherhammer\",\"schema\":" + std::to_string(kSchemaVersion) +
                       ",\"instrument\":\"" + desc_.name + "\",\"params\":{";
     char buf[64];
     for (int i = 0; i < kNumParams; ++i) {
         std::snprintf(buf, sizeof buf, "%s\"%s\":%.9g", i ? "," : "", paramInfo(i).symbol,
-                      double(params_[i].load()));
+                      double(paramValues ? paramValues[i] : params_[i].load()));
         out += buf;
     }
     out += "}}";

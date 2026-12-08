@@ -8,3 +8,4 @@ add_library(aether_core STATIC
 target_include_directories(aether_core PUBLIC include)
 # The DSP core must stay free of framework dependencies.
 target_compile_options(aether_core PRIVATE -fno-math-errno)
+set_target_properties(aether_core PROPERTIES POSITION_INDEPENDENT_CODE ON)

@@ -100,9 +100,14 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
         }
     }
 
-    designAll(desc_, designParamsFromCurrent(), *slots_[audioSlot_], &designCache_);
-    dirty_.store(false);
-    slots_[audioSlot_]->generation = ++generationCounter_;
+    if (opt_.deferDesign) {
+        slots_[audioSlot_]->generation = 0; // not ready
+        dirty_.store(true);
+    } else {
+        designAll(desc_, designParamsFromCurrent(), *slots_[audioSlot_], &designCache_);
+        dirty_.store(false);
+        slots_[audioSlot_]->generation = ++generationCounter_;
+    }
     cs_ = slots_[audioSlot_].get();
     boardModesActive_ = cs_->board.numModes;
 
@@ -664,6 +669,11 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
 void Engine::process(float* outL, float* outR, int frames, const Event* events, int numEvents) {
     DenormalGuard guard;
     swapCoefficientsIfReady();
+    if (cs_->generation == 0) { // deferred design not finished yet
+        std::fill(outL, outL + frames, 0.0f);
+        std::fill(outR, outR + frames, 0.0f);
+        return;
+    }
     int pos = 0, ei = 0;
     const int S = opt_.subBlock;
     while (pos < frames) {

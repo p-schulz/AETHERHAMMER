@@ -295,8 +295,10 @@ DispersionFit fitDispersion(double f0, double B, double fs, int Mmax, int nfitMa
     }
     // Deterministic starts: pole angles spread over the fitted band, then
     // seeded random perturbations of it (same seed -> same design everywhere).
+    // Ten starts usually suffice; a poor fit (local minimum) gets up to 60.
     Rng rng(0xD15Bull);
-    for (int start = 0; start < 10; ++start) {
+    for (int start = 0; start < 60; ++start) {
+        if (start >= 10 && best.M == M && best.rmsCents < 0.3) break;
         for (int i = 0; i < M; ++i) {
             const double t = M > 1 ? double(i) / (M - 1) : 0.5;
             double th = 0.3 * wlo + t * (whi - 0.3 * wlo);
