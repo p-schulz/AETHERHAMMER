@@ -1,0 +1,6 @@
+add_executable(aether-tests test_main.cpp)
+target_link_libraries(aether-tests PRIVATE aether_core)
+target_include_directories(aether-tests PRIVATE ${PROJECT_SOURCE_DIR}/tools/common)
+add_test(NAME physics COMMAND aether-tests)
+add_test(NAME passivity_long COMMAND aether-tests --long passivity)
+set_tests_properties(passivity_long PROPERTIES LABELS long)

@@ -1,0 +1,191 @@
+#pragma once
+// AETHERHAMMER realtime engine. Host independent.
+//
+// Threading contract:
+//  * process() runs on the audio thread: no allocation, no locks.
+//  * setParam() may be called from any thread (atomic store).
+//  * updateCoefficients() runs on a control thread (or synchronously in
+//    offline use); it designs a new coefficient set and hands it to the audio
+//    thread through a lock-free triple buffer.
+#include <atomic>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "aether/Config.h"
+#include "aether/Design.h"
+#include "aether/Events.h"
+#include "aether/Instrument.h"
+#include "aether/Params.h"
+
+namespace aether {
+
+struct EngineOptions {
+    int  subBlock = 8;          // global bridge bus delay in samples (1..kMaxSubBlock)
+    int  modalFromKey = 64;     // keys >= this use modal strings (64 = C6)
+    bool rigidBridge = false;   // test mode: strings terminate on a rigid bridge, no soundboard
+    bool sleepEnabled = true;
+    // Plugin use: prepare() does not design coefficients; process() outputs
+    // silence until the control thread has published the first set.
+    bool deferDesign = false;
+};
+
+struct EngineStats {
+    int awakeChoruses = 0;
+    int awakeStrings = 0;
+    int watchdogResets = 0;
+    unsigned coeffGeneration = 0;
+};
+
+class Engine {
+public:
+    Engine();
+    ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    // Allocates everything. Not realtime safe.
+    void prepare(double sampleRate, int maxBlock, const EngineOptions& opt = {});
+    void setInstrument(const InstrumentDesc& d); // call before prepare() or followed by updateCoefficients()
+    void reset();                                 // silence all state (not realtime safe w.r.t. host timing, but no alloc)
+
+    // Audio thread. Events must be sorted by frame; frames >= 'frames' are clamped.
+    void process(float* outL, float* outR, int frames, const Event* events, int numEvents);
+
+    // Any thread.
+    void  setParam(ParamId id, float value);
+    float getParam(ParamId id) const;
+    bool  coefficientsDirty() const { return dirty_.load(std::memory_order_acquire); }
+    bool  ready() const { return cs_ != nullptr && cs_->generation != 0; }
+
+    // Control thread. Returns true if a new set was published.
+    bool updateCoefficients();
+
+    // State (versioned JSON). paramValues (kNumParams entries) overrides the
+    // stored values, e.g. to save requested rather than device-capped values.
+    std::string getState(const float* paramValues = nullptr) const;
+    bool setState(const std::string& json);
+
+    // Introspection (tests, tools; read from the audio thread's view, not synchronized).
+    EngineStats stats() const;
+    double chorusEnergy(int key) const;
+    double lastContactMs(int key) const;
+    double lastPeakForce(int key) const;
+    // Record the hammer force (N) of one key, one value per sample, into a
+    // caller-owned buffer (tests and calibration tools). key < 0 disables.
+    void setForceProbe(int key, float* buffer, int capacity) { probeKey_ = key; probeBuf_ = buffer; probeCap_ = capacity; probeLen_ = 0; }
+    int  forceProbeLength() const { return probeLen_; }
+    const CoeffSet& activeCoefficients() const { return *slots_[audioSlot_]; }
+    const InstrumentDesc& instrument() const { return desc_; }
+    double sampleRate() const { return fs_; }
+
+private:
+    struct Hammer {
+        bool   active = false;
+        bool   contact = false;
+        bool   everContacted = false;
+        bool   statsDone = false;
+        double yh = 0, vh = 0;   // hammer position / velocity
+        double ys = 0;           // string displacement at the strike point (waveguide)
+        double Xprev = 0, I = 0; // hysteresis state
+        double F = 0;
+        double peakF = 0;
+        int    sinceContact = 0;
+        int    contactSamples = 0;
+        int    lastContactSamples = 0;
+        double lastPeakF = 0;
+    };
+
+    struct Chorus {
+        // waveguide
+        float* buf[kMaxStringsPerKey]{};
+        int    cap[kMaxStringsPerKey]{};
+        int    w[kMaxStringsPerKey]{};
+        float  thX1[kMaxStringsPerKey]{}, thY1[kMaxStringsPerKey]{};
+        float  lossY1[kMaxStringsPerKey]{};
+        float  disp[kMaxStringsPerKey][2 * kMaxDispSections + 2]{};
+        // modal
+        float  q1[kMaxStringsPerKey][kMaxStringModes]{};
+        float  q2[kMaxStringsPerKey][kMaxStringModes]{};
+        float  qNew[kMaxStringsPerKey][kMaxStringModes]{};
+        float  a1e[kMaxStringsPerKey][kMaxStringModes]{};
+        float  a2e[kMaxStringsPerKey][kMaxStringModes]{};
+        float  vJ1 = 0, vJ2 = 0;
+        float  Fh1 = 0;          // hammer force of the previous sample (modal)
+        float  modalDamperApplied = -1;
+        // common
+        Hammer hammer;
+        float  energy = 0;
+        bool   awake = false;
+        int    awakeSamples = 0;
+        bool   keyDown = false;
+        float  damper = 1;        // 1 = damper fully on the strings
+        float  damperTarget = 1;
+        float  damperRate = 0;    // per sample
+    };
+
+    void applyEvent(const Event& e);
+    void noteOn(int key, int velocity);
+    void noteOff(int key, int releaseVelocity);
+    void keyDownSilent(int key);
+    void updateDamperTargets();
+    void wake(int key);
+    void sleep(int key);
+    void processSubBlock(int start, int n, float* outL, float* outR);
+    void processWaveguide(int key, int n, float sympGain);
+    void processModal(int key, int n, float sympGain);
+    double hammerStep(Hammer& h, const HammerCoeffs& hc, double ysPred, double compliance);
+    void swapCoefficientsIfReady();
+    void onCoefficientsChanged();
+    DesignParams designParamsFromCurrent() const;
+    float readVb(int zone, int age) const;
+
+    // configuration
+    double fs_ = 48000;
+    int maxBlock_ = 512;
+    EngineOptions opt_;
+    InstrumentDesc desc_;
+
+    // parameters
+    std::atomic<float> params_[kNumParams];
+    std::atomic<bool> dirty_{true};
+
+    // coefficients (triple buffer)
+    std::unique_ptr<CoeffSet> slots_[3];
+    int audioSlot_ = 0;
+    int controlSlot_ = 1;
+    std::atomic<int> middleSlot_{2};
+    static constexpr int kNewFlag = 4;
+    const CoeffSet* cs_ = nullptr;
+    DesignCache designCache_;
+    unsigned generationCounter_ = 0;
+
+    // strings
+    std::vector<float> arena_;
+    Chorus chorus_[kNumKeys];
+    int awakeList_[kNumKeys]{};
+    int numAwake_ = 0;
+
+    // soundboard
+    float boardS1_[kMaxBoardModes]{}, boardS2_[kMaxBoardModes]{}, boardV1_[kMaxBoardModes]{};
+    int   boardModesActive_ = 0;
+    static constexpr int kVbRing = 64;
+    float vbRing_[kNumZones][kVbRing]{};
+    int   vbPos_ = 0;           // next write index
+    float vbPeak_[kNumZones]{}; // last sub-block peak, for waking sleeping strings
+    float zoneF_[kNumZones][kMaxSubBlock]{};
+
+    // output radiation filters (per zone high band)
+    float hpX1_[kNumZones]{}, hpY1_[kNumZones]{}, lpY1_[kNumZones]{};
+    float hpA_ = 0, lpA_ = 0;
+    float outGainSmoothed_ = 1;
+
+    // pedals
+    float sustain_ = 0;  // 0..1
+    int   watchdogResets_ = 0;
+    int    probeKey_ = -1;
+    float* probeBuf_ = nullptr;
+    int    probeCap_ = 0, probeLen_ = 0;
+};
+
+} // namespace aether

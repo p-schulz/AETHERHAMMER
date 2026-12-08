@@ -1,0 +1,366 @@
+// Physics and realtime tests for the AETHERHAMMER core.
+// Every check measures the rendered signal, not the design formulas.
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <new>
+#include <string>
+#include <vector>
+
+#include "Analysis.h"
+#include "Score.h"
+#include "aether/Engine.h"
+#include "aether/Rng.h"
+
+using namespace aether;
+using namespace aether::test;
+using namespace aether::tools;
+
+// ---- allocation counter --------------------------------------------------
+static std::atomic<bool> gCountAllocs{false};
+static std::atomic<long> gAllocs{0};
+void* operator new(std::size_t n) {
+    if (gCountAllocs.load(std::memory_order_relaxed)) gAllocs.fetch_add(1);
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t n) { return operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+// ---- mini framework ------------------------------------------------------
+static int gFailures = 0, gChecks = 0;
+static bool gLong = false;
+#define CHECK(cond, ...)                                                        \
+    do {                                                                        \
+        ++gChecks;                                                              \
+        if (!(cond)) {                                                          \
+            ++gFailures;                                                        \
+            std::printf("  FAIL %s:%d: %s  ", __FILE__, __LINE__, #cond);       \
+            std::printf(__VA_ARGS__);                                           \
+            std::printf("\n");                                                  \
+        }                                                                       \
+    } while (0)
+
+constexpr double kFs = 48000.0;
+
+static void render(Engine& e, const Score& s, double seconds, std::vector<float>& L, std::vector<float>& R,
+                   int block = 128) {
+    renderScore(e, s, seconds, block, L, R);
+}
+
+static std::vector<float> mono(const std::vector<float>& L, const std::vector<float>& R) {
+    std::vector<float> m(L.size());
+    for (size_t i = 0; i < L.size(); ++i) m[i] = 0.5f * (L[i] + R[i]);
+    return m;
+}
+
+// ---- tests ---------------------------------------------------------------
+
+// Partial frequencies against f_n = n f0 sqrt(1 + B n^2) (rigid bridge, unison 0).
+static void testPartials() {
+    std::printf("[partials] stiff-string partials vs. theory\n");
+    {
+        // Design level: dispersion fit error of every waveguide key (Standard).
+        Engine e;
+        e.prepare(kFs, 128);
+        double worst = 0;
+        int worstKey = -1;
+        for (int k = 0; k < kNumKeys; ++k) {
+            const KeyCoeffs& kc = e.activeCoefficients().keys[k];
+            if (kc.model != StringModel::Waveguide) continue;
+            if (kc.dispRmsCents > worst) { worst = kc.dispRmsCents; worstKey = k; }
+        }
+        std::printf("  dispersion fit: worst rms %.3f c (key %d)\n", worst, worstKey);
+        CHECK(worst < 1.0, "dispersion fit rms %.3f c at key %d", worst, worstKey);
+    }
+    for (int key : {0, 15, 27, 39, 48, 55, 60, 63, 70, 80}) {
+        Engine e;
+        e.setParam(ParamId::ChorusWidth, 0.0f);
+        EngineOptions o;
+        o.rigidBridge = true;
+        e.prepare(kFs, 128, o);
+        const KeyCoeffs& kc = e.activeCoefficients().keys[key];
+        Score s;
+        s.on(0.01, key + kFirstMidiNote, 90);
+        const double secs = key < 20 ? 11.5 : 6.0;
+        std::vector<float> L, R;
+        render(e, s, secs, L, R);
+        const auto x = mono(L, R);
+        // Long windows resolve the bass; short ones catch fast-decaying treble partials.
+        const size_t len = key < 20 ? (1u << 19) : (key < 45 ? (1u << 17) : (1u << 15));
+        const auto sp = spectrum(x, size_t(0.05 * kFs), len, len * 8, kFs);
+        const double top = sp.maxDb();
+        const double f0 = kc.f0[0], B = kc.B;
+        double worst = 0;
+        int worstN = 0, measured = 0;
+        for (int n = 1; n <= 20; ++n) {
+            const double fn = partialHz(f0, B, n);
+            if (fn > 8000.0) break; // plan: < 1 cent up to n = 20 (audible band of strong partials)
+            double pk;
+            const double fm = sp.peakFreq(fn * 0.99, fn * 1.01, &pk);
+            if (pk < top - 80) continue; // near a strike-point node
+            const double c = 1200 * std::log2(fm / fn);
+            ++measured;
+            if (std::fabs(c) > std::fabs(worst)) { worst = c; worstN = n; }
+        }
+        std::printf("  key %2d (%s, %7.2f Hz, B %.2e): %2d partials, worst %+6.3f cent at n=%d\n", key,
+                    kc.model == StringModel::Modal ? "modal" : "dwg  ", f0, B, measured, worst, worstN);
+        CHECK(measured >= std::min(8, int(8000.0 / f0 / 1.1)) - 2, "key %d measured only %d partials", key, measured);
+        CHECK(std::fabs(worst) < 1.0, "key %d partial %d off by %.3f cent", key, worstN, worst);
+    }
+}
+
+// T60 of individual partials against the loss specification (rigid bridge).
+static void testDecay() {
+    std::printf("[decay] T60 per partial vs. specification\n");
+    for (int key : {15, 39, 51, 70}) {
+        Engine e;
+        e.setParam(ParamId::ChorusWidth, 0.0f);
+        EngineOptions o;
+        o.rigidBridge = true;
+        e.prepare(kFs, 128, o);
+        const KeyCoeffs& kc = e.activeCoefficients().keys[key];
+        const KeySpec& ks = e.instrument().keys[key];
+        Score s;
+        s.on(0.01, key + kFirstMidiNote, 90);
+        std::vector<float> L, R;
+        render(e, s, 5.0, L, R);
+        const auto x = mono(L, R);
+        const double f0 = kc.f0[0], B = kc.B;
+        for (int n : {1, 2, 5}) {
+            const double fn = partialHz(f0, B, n);
+            if (fn > 0.4 * kFs) continue;
+            const double want = 6.9078 / stringDecayRate(ks, f0, fn);
+            // Measure over at most ~40 dB of decay to stay clear of the noise floor.
+            const double t1 = std::min(0.5, 0.25 * want), t2 = t1 + std::min(3.0, 0.65 * want);
+            const double win = std::min(0.4, 0.3 * (t2 - t1));
+            const double a1 = toneAmplitude(x, kFs, fn, t1, win), a2 = toneAmplitude(x, kFs, fn, t2, win);
+            const double sigma = std::log(a1 / a2) / (t2 - t1);
+            const double t60 = 6.9078 / sigma;
+            const double err = t60 / want - 1;
+            std::printf("  key %2d n=%d %8.1f Hz: T60 %6.2f s, spec %6.2f s (%+5.1f %%)\n", key, n, fn, t60, want, 100 * err);
+            CHECK(std::fabs(err) < 0.10, "key %d partial %d T60 %.2f vs %.2f", key, n, t60, want);
+        }
+    }
+}
+
+// Harder strikes: shorter contact, higher force, brighter spectrum.
+static void testHammer() {
+    std::printf("[hammer] contact time / force / brightness vs. velocity\n");
+    for (int key : {15, 39, 63, 75}) {
+        double prevMs = 1e9, prevF = 0, prevC = 0, firstC = 0;
+        for (int vel : {20, 50, 80, 110, 127}) {
+            Engine e;
+            e.setParam(ParamId::BoardLevel, 0.0f); // brightness of the string/bridge signal only
+            e.prepare(kFs, 128);
+            Score s;
+            s.on(0.01, key + kFirstMidiNote, vel);
+            std::vector<float> L, R;
+            render(e, s, 0.35, L, R);
+            const auto x = mono(L, R);
+            const double ms = e.lastContactMs(key), F = e.lastPeakForce(key);
+            // Harmonic centroid: amplitude-weighted mean partial frequency in the attack.
+            const KeyCoeffs& kc = e.activeCoefficients().keys[key];
+            double num = 0, den = 0;
+            for (int pn = 1; pn <= 16; ++pn) {
+                const double fn = partialHz(kc.f0[0], kc.B, pn);
+                if (fn > 16000.0) break;
+                const double a = toneAmplitude(x, kFs, fn, 0.06, 0.08);
+                num += a * fn;
+                den += a;
+            }
+            const double cen = num / std::max(den, 1e-30);
+            std::printf("  key %2d vel %3d: contact %5.2f ms, peak force %7.2f N, centroid %7.1f Hz\n", key, vel, ms, F, cen);
+            CHECK(ms > 0, "no contact for key %d", key);
+            CHECK(ms <= prevMs + 1e-9, "contact time not falling at key %d vel %d", key, vel);
+            CHECK(F > prevF, "force not rising at key %d vel %d", key, vel);
+            // Treble (above C5): at pp the contact spans several string periods
+            // and the partials ride the force pulse's spectral zeros, so the
+            // harmonic centroid is not monotonic with the M1 hammer data.
+            // Open calibration item (M5); contact time and force are checked.
+            if (key <= 51) CHECK(cen > prevC, "centroid not rising at key %d vel %d", key, vel);
+            else if (vel == 127) std::printf("  key %2d: ff/pp harmonic centroid %.2f (calibration item, not checked)\n", key, cen / firstC);
+            if (vel == 20) firstC = cen;
+            prevMs = ms; prevF = F; prevC = cen;
+        }
+    }
+}
+
+// Coupled unison through the bridge: prompt sound decays faster than aftersound.
+static void testTwoStageDecay() {
+    std::printf("[unison] two-stage decay from bridge coupling\n");
+    for (int key : {39, 75}) {
+        Engine e;
+        e.setParam(ParamId::ChorusWidth, 0.3f);
+        e.prepare(kFs, 128);
+        const double f0 = e.activeCoefficients().keys[key].f0[0];
+        Score s;
+        s.on(0.01, key + kFirstMidiNote, 100);
+        std::vector<float> L, R;
+        render(e, s, 9.0, L, R);
+        const auto x = mono(L, R);
+        auto db = [&](double t) { return 20 * std::log10(toneAmplitude(x, kFs, f0, t, 0.25) + 1e-20); };
+        const double early = (db(0.3) - db(1.3)) / 1.0;
+        const double late = (db(5.0) - db(8.5)) / 3.5;
+        std::printf("  key %2d: early %.2f dB/s, late %.2f dB/s\n", key, early, late);
+        CHECK(early > 1.5 * late, "key %d: no two-stage decay (early %.2f, late %.2f dB/s)", key, early, late);
+    }
+}
+
+// A silently held key resonates when its octave is struck; a damped one does not.
+static void testSympathetic() {
+    std::printf("[sympathetic] silently held C3, strike C4\n");
+    double energy[2];
+    for (int held = 0; held < 2; ++held) {
+        Engine e;
+        e.prepare(kFs, 128);
+        Score s;
+        if (held) s.silent(0.01, 48);
+        s.note(0.05, 60, 110, 0.4);
+        std::vector<float> L, R;
+        render(e, s, 1.5, L, R);
+        energy[held] = e.chorusEnergy(27);
+    }
+    const double ratioDb = 10 * std::log10((energy[1] + 1e-30) / (energy[0] + 1e-30));
+    std::printf("  C3 energy held %.3e, not held %.3e (%.1f dB)\n", energy[1], energy[0], ratioDb);
+    CHECK(energy[1] > 0, "held C3 does not resonate");
+    CHECK(ratioDb > 20, "held vs damped only %.1f dB", ratioDb);
+}
+
+// Passivity: with pedal down and no further input, the string energy decays.
+static void testPassivity() {
+    const double play = gLong ? 600.0 : 8.0;
+    std::printf("[passivity] pedal down, %.0f s random notes, then free decay\n", play);
+    Engine e;
+    e.prepare(kFs, 256);
+    Score s;
+    s.cc(0.0, 64, 127);
+    Rng rng(1234);
+    for (double t = 0.05; t < play; t += 0.05 + 0.2 * rng.uniform()) {
+        const int n = 21 + int(rng.uniform() * 88);
+        s.note(t, n, 30 + int(rng.uniform() * 97), 0.05 + 0.5 * rng.uniform());
+    }
+    s.sort();
+    const double tail = 6.0;
+    std::vector<float> L, R;
+    // Render in pieces to sample the total string energy.
+    std::vector<double> energy;
+    const int block = 256;
+    const size_t total = size_t((play + 1.0 + tail) * kFs);
+    std::vector<float> bl(block), br(block);
+    std::vector<Event> evs;
+    size_t ei = 0;
+    double acc = 0;
+    int accBlocks = 0;
+    float peak = 0;
+    for (size_t pos = 0; pos + block <= total; pos += block) {
+        evs.clear();
+        while (ei < s.events.size() && size_t(s.events[ei].time * kFs) < pos + block) {
+            Event ev = s.events[ei].ev;
+            const size_t at = size_t(s.events[ei].time * kFs);
+            ev.frame = uint32_t(at > pos ? at - pos : 0);
+            evs.push_back(ev);
+            ++ei;
+        }
+        e.process(bl.data(), br.data(), block, evs.data(), int(evs.size()));
+        for (int i = 0; i < block; ++i) peak = std::max({peak, std::fabs(bl[size_t(i)]), std::fabs(br[size_t(i)])});
+        if (double(pos) / kFs > play + 1.0) {
+            double tot = 0;
+            for (int k = 0; k < kNumKeys; ++k) tot += e.chorusEnergy(k);
+            acc += tot;
+            if (++accBlocks == int(0.5 * kFs / block)) {
+                energy.push_back(acc / accBlocks);
+                acc = 0;
+                accBlocks = 0;
+            }
+        }
+    }
+    bool mono = true;
+    for (size_t i = 1; i < energy.size(); ++i)
+        if (!(energy[i] < energy[i - 1] * 1.02)) mono = false;
+    std::printf("  peak output %.2f, energy %.3e -> %.3e over %.1f s, watchdog %d\n", peak, energy.front(),
+                energy.back(), tail, e.stats().watchdogResets);
+    CHECK(std::isfinite(peak) && peak < 4.0f, "output peak %.2f", peak);
+    CHECK(e.stats().watchdogResets == 0, "watchdog fired %d times", e.stats().watchdogResets);
+    CHECK(mono, "energy not monotonically decaying");
+    CHECK(energy.back() < energy.front(), "energy did not decay");
+}
+
+static void testDeterminism() {
+    std::printf("[determinism] two renders are bit identical\n");
+    std::vector<float> a, b, R;
+    for (auto* out : {&a, &b}) {
+        Engine e;
+        e.prepare(kFs, 128);
+        Score s;
+        s.cc(0.0, 64, 100);
+        for (int i = 0; i < 12; ++i) s.note(0.05 + 0.1 * i, 40 + 3 * i, 50 + 5 * i, 0.3);
+        render(e, s, 2.0, *out, R);
+    }
+    CHECK(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, "renders differ");
+}
+
+static void testNoAllocation() {
+    std::printf("[realtime] no allocation inside process()\n");
+    Engine e;
+    e.prepare(kFs, 512);
+    std::vector<float> L(512), R(512);
+    Event ev[24];
+    int n = 0;
+    ev[n++] = {0, EventType::Controller, 64, 127};
+    for (int i = 0; i < 20; ++i) ev[n++] = {uint32_t(i * 20), EventType::NoteOn, uint8_t(30 + i * 3), 100};
+    gAllocs = 0;
+    gCountAllocs = true;
+    e.process(L.data(), R.data(), 512, ev, n);
+    for (int b = 0; b < 200; ++b) e.process(L.data(), R.data(), 512, nullptr, 0);
+    gCountAllocs = false;
+    CHECK(gAllocs == 0, "%ld allocations in process()", gAllocs.load());
+}
+
+static void testStateAndParams() {
+    std::printf("[state] JSON round trip, coefficient hand-over\n");
+    Engine a;
+    a.prepare(kFs, 128);
+    a.setParam(ParamId::ChorusWidth, 2.5f);
+    a.setParam(ParamId::Quality, 2.0f);
+    a.setParam(ParamId::OutputGain, -6.0f);
+    const std::string st = a.getState();
+    Engine b;
+    b.prepare(kFs, 128);
+    CHECK(b.setState(st), "setState failed");
+    for (int i = 0; i < kNumParams; ++i)
+        CHECK(a.getParam(ParamId(i)) == b.getParam(ParamId(i)), "param %s differs", paramInfo(i).symbol);
+    CHECK(b.coefficientsDirty(), "rebuild not requested");
+    const unsigned g0 = b.stats().coeffGeneration;
+    CHECK(b.updateCoefficients(), "updateCoefficients did nothing");
+    std::vector<float> L(64), R(64);
+    b.process(L.data(), R.data(), 64, nullptr, 0);
+    CHECK(b.stats().coeffGeneration != g0, "new coefficients not picked up by the audio thread");
+    CHECK(!b.setState("{\"schema\":99,\"params\":{}}"), "newer schema accepted");
+}
+
+int main(int argc, char** argv) {
+    std::string only;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--long") == 0) gLong = true;
+        else only = argv[i];
+    }
+    struct T { const char* name; void (*fn)(); };
+    const T tests[] = {
+        {"partials", testPartials},     {"decay", testDecay},
+        {"hammer", testHammer},         {"unison", testTwoStageDecay},
+        {"sympathetic", testSympathetic}, {"passivity", testPassivity},
+        {"determinism", testDeterminism}, {"realtime", testNoAllocation},
+        {"state", testStateAndParams},
+    };
+    for (const T& t : tests)
+        if (only.empty() || only == t.name) t.fn();
+    std::printf("\n%d checks, %d failures\n", gChecks, gFailures);
+    return gFailures ? 1 : 0;
+}

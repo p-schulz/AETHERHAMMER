@@ -1,0 +1,25 @@
+# Cross-compile for the uConsole (CM4/CM5, Debian arm64).
+# Usage: cmake --preset uconsole   (needs g++-aarch64-linux-gnu and optionally a sysroot)
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER   aarch64-linux-gnu-gcc)
+set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
+if(DEFINED ENV{AETHER_SYSROOT})
+  set(CMAKE_SYSROOT $ENV{AETHER_SYSROOT})
+endif()
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+# Lets the build run target tools (DPF's LV2 TTL generator) and ctest under
+# user-mode emulation when qemu-aarch64 is installed.
+find_program(AETHER_QEMU qemu-aarch64)
+if(AETHER_QEMU)
+  if(DEFINED ENV{AETHER_SYSROOT})
+    set(_aether_qemu_root $ENV{AETHER_SYSROOT})
+  else()
+    set(_aether_qemu_root /usr/aarch64-linux-gnu)
+  endif()
+  set(CMAKE_CROSSCOMPILING_EMULATOR "${AETHER_QEMU};-L;${_aether_qemu_root}")
+endif()

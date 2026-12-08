@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build python3-numpy python3-scipy
+      - name: Configure (core, tests, tools, plugin)
+        run: cmake --preset plugin
+      - name: Build
+        run: cmake --build build/plugin
+      - name: Physics tests and CLAP smoke test
+        run: ctest --test-dir build/plugin --output-on-failure -LE long
+      - name: Benchmark (informational)
+        run: ./build/plugin/tools/bench/aether-bench --seconds 4
+      - name: Python analysis tool
+        run: |
+          ./build/plugin/tools/render/aether-render --scenario c4 --out c4.wav
+          python3 tools/python/analyze.py partials c4.wav --midi 60
+
+  uconsole:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install cross toolchain and qemu
+        run: sudo apt-get update && sudo apt-get install -y ninja-build g++-aarch64-linux-gnu qemu-user
+      - name: Configure (aarch64, cortex-a72)
+        run: cmake --preset uconsole
+      - name: Build
+        run: cmake --build build/uconsole
+      - name: Physics tests under qemu
+        run: ctest --test-dir build/uconsole --output-on-failure -LE long -R physics
+        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aetherhammer-aarch64
+          path: |
+            build/uconsole/bin/aetherhammer.vst3
+            build/uconsole/bin/aetherhammer.lv2
+            build/uconsole/bin/aetherhammer.clap
+            build/uconsole/bin/aetherhammer

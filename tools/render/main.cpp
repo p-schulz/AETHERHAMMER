@@ -1,0 +1,111 @@
+// aether-render: offline renderer for listening tests, golden renders and A/B analysis.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "Score.h"
+#include "WavIO.h"
+#include "aether/Engine.h"
+
+using namespace aether;
+using namespace aether::tools;
+
+static void usage() {
+    std::puts(
+        "usage: aether-render [options]\n"
+        "  --out FILE.wav          output (default out.wav)\n"
+        "  --score FILE            text score: '<t> on|off|cc|silent <a> [<b>]'\n"
+        "  --scenario NAME         c4 | scale | chord | pedal | repetition | velocities | sympathetic\n"
+        "  --seconds S             length (default: score end + 4 s)\n"
+        "  --fs HZ                 sample rate (default 48000)\n"
+        "  --block N               host block size (default 128)\n"
+        "  --subblock N            bridge bus delay (default 8)\n"
+        "  --modal-from KEY        first key (0..88) using modal strings (default 64)\n"
+        "  --rigid                 rigid bridge, no soundboard (test mode)\n"
+        "  --param SYMBOL=VALUE    set a macro parameter (repeatable)\n"
+        "  --dump                  print the per-key design table and exit\n");
+}
+
+static Score scenario(const std::string& name) {
+    Score s;
+    if (name == "c4") s.note(0.1, 60, 90, 3.0);
+    else if (name == "scale") { for (int i = 0; i < 8; ++i) s.note(0.1 + i * 0.4, 21 + i * 12, 90, 0.35); }
+    else if (name == "chord") { for (int n : {48, 52, 55, 60, 64}) s.note(0.1, n, 100, 3.0); }
+    else if (name == "pedal") {
+        s.cc(0.05, 64, 127);
+        for (int n : {36, 43, 48, 52, 55, 60, 64, 67, 72, 76}) s.note(0.1, n, 110, 0.3);
+        s.cc(4.0, 64, 0);
+    } else if (name == "repetition") { for (int i = 0; i < 8; ++i) s.note(0.1 + i * 0.12, 60, 70 + i * 6, 0.08); }
+    else if (name == "velocities") { int i = 0; for (int v : {20, 45, 70, 95, 127}) s.note(0.1 + 1.5 * i++, 60, v, 1.2); }
+    else if (name == "sympathetic") { s.silent(0.05, 48); s.note(0.2, 60, 110, 0.3); s.off(3.0, 48); }
+    return s;
+}
+
+int main(int argc, char** argv) {
+    std::string out = "out.wav", scoreFile, scen;
+    double seconds = -1, fs = 48000;
+    int block = 128;
+    EngineOptions opt;
+    bool dump = false;
+    Engine eng;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) { usage(); std::exit(1); } return argv[++i]; };
+        if (a == "--out") out = next();
+        else if (a == "--score") scoreFile = next();
+        else if (a == "--scenario") scen = next();
+        else if (a == "--seconds") seconds = std::atof(next().c_str());
+        else if (a == "--fs") fs = std::atof(next().c_str());
+        else if (a == "--block") block = std::atoi(next().c_str());
+        else if (a == "--subblock") opt.subBlock = std::atoi(next().c_str());
+        else if (a == "--modal-from") opt.modalFromKey = std::atoi(next().c_str());
+        else if (a == "--rigid") opt.rigidBridge = true;
+        else if (a == "--dump") dump = true;
+        else if (a == "--param") {
+            std::string kv = next();
+            const size_t eq = kv.find('=');
+            const int idx = eq == std::string::npos ? -1 : paramIndexFromSymbol(kv.substr(0, eq).c_str());
+            if (idx < 0) { std::fprintf(stderr, "unknown parameter '%s'\n", kv.c_str()); return 1; }
+            eng.setParam(static_cast<ParamId>(idx), float(std::atof(kv.substr(eq + 1).c_str())));
+        } else { usage(); return a == "--help" || a == "-h" ? 0 : 1; }
+    }
+    eng.prepare(fs, block, opt);
+
+    if (dump) {
+        const CoeffSet& cs = eng.activeCoefficients();
+        std::printf("key midi model ns   f0(Hz)        B     Z(kg/s)  N/modes M  nfit  rms(c) hammer m(g)  p\n");
+        for (int k = 0; k < kNumKeys; ++k) {
+            const KeyCoeffs& kc = cs.keys[k];
+            const auto ph = deriveString(eng.instrument().keys[k], kc.f0[0], 1.0);
+            std::printf("%3d %4d %5s %2d %9.3f %10.3e %8.3f %5d %2d %5d %6.3f %8.2f %5.2f\n", k, k + kFirstMidiNote,
+                        kc.model == StringModel::Waveguide ? "dwg" : "modal", kc.numStrings, kc.f0[0], kc.B, ph.Z,
+                        kc.model == StringModel::Waveguide ? kc.wg[0].N : kc.modal[0].numModes, kc.dispM, kc.dispFitPartials,
+                        kc.dispRmsCents, kc.hammer.mass * 1000, kc.hammer.p);
+        }
+        std::printf("board modes: %d (%.1f .. %.1f Hz)\n", cs.board.numModes, cs.board.freq[0],
+                    cs.board.numModes ? cs.board.freq[cs.board.numModes - 1] : 0.0f);
+        return 0;
+    }
+
+    Score score;
+    if (!scoreFile.empty() && !score.load(scoreFile)) { std::fprintf(stderr, "cannot read %s\n", scoreFile.c_str()); return 1; }
+    if (!scen.empty()) score = scenario(scen);
+    if (score.events.empty()) score = scenario("c4");
+    if (seconds <= 0) seconds = score.end() + 4.0;
+
+    std::vector<float> L, R;
+    renderScore(eng, score, seconds, block, L, R);
+    float peak = 0;
+    double rms = 0;
+    for (size_t i = 0; i < L.size(); ++i) {
+        peak = std::max({peak, std::fabs(L[i]), std::fabs(R[i])});
+        rms += 0.5 * (double(L[i]) * L[i] + double(R[i]) * R[i]);
+    }
+    rms = std::sqrt(rms / std::max<size_t>(1, L.size()));
+    if (!writeWavFloat(out, L, R, int(fs))) { std::fprintf(stderr, "cannot write %s\n", out.c_str()); return 1; }
+    std::printf("%s: %.2f s, peak %.1f dBFS, rms %.1f dBFS, watchdog resets %d\n", out.c_str(), seconds,
+                20 * std::log10(peak + 1e-12), 20 * std::log10(rms + 1e-12), eng.stats().watchdogResets);
+    return 0;
+}
