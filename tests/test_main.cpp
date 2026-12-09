@@ -120,7 +120,7 @@ static void testPartials() {
             if (fn > 8000.0) break; // plan: < 1 cent up to n = 20 (audible band of strong partials)
             double pk;
             const double fm = sp.peakFreq(fn * 0.99, fn * 1.01, &pk);
-            if (pk < top - 80) continue; // near a strike-point node
+            if (pk < top - 90) continue; // near a strike-point node (or a notch of the radiation bank)
             const double c = 1200 * std::log2(fm / fn);
             ++measured;
             if (std::fabs(c) > std::fabs(worst)) { worst = c; worstN = n; }

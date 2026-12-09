@@ -527,7 +527,7 @@ def eq_power(gains, hp_hz, f=BAND_F, fs=ENGINE_FS):
 
     for g, fc in zip(gains, EQ_HZ):
         g = float(np.clip(g, -24.0, 24.0))
-        if abs(g) < 1e-3 or fc >= 0.45 * fs:
+        if fc >= 0.45 * fs:      # (the engine also skips gains below 0.001 dB; a 0 dB section is unity)
             continue
         A, w = 10 ** (g / 40), 2 * np.pi * fc / fs
         al, c = np.sin(w) / (2 * EQ_Q), np.cos(w)
