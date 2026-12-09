@@ -428,7 +428,7 @@ std::array<double, kNumKeys> computeTuning(const InstrumentDesc& d, double a4, d
     for (int k = 61; k < kNumKeys; ++k) cents[k] = cents[k - 12] + octUp(k - 12);
     for (int k = 35; k >= 0; --k) cents[k] = cents[k + 12] - octUp(k);
     for (int k = 0; k < kNumKeys; ++k)
-        f[k] = equalTemperedHz(k, a4) * std::pow(2.0, stretch * cents[k] / 1200.0);
+        f[k] = equalTemperedHz(k, a4) * std::pow(2.0, (stretch * cents[k] + d.keys[k].tuneCents) / 1200.0);
     return f;
 }
 
@@ -565,6 +565,34 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
             }
         }
         kc.sumZ = float(sumZ);
+
+        // Rear duplex segment (same tension and mass per length as the string).
+        kc.duplex = DuplexCoeffs{};
+        if (ks.duplexRatio > 0) {
+            const StringPhysics ph = deriveString(ks, fKey, p.lengthScale);
+            const double Ld = ph.length / ks.duplexRatio;
+            const double fd = fKey * ks.duplexRatio;
+            const double T = 1.0 / fs;
+            const double sg = 6.9078 / ks.duplexT60;
+            DuplexCoeffs& dc = kc.duplex;
+            for (int n = 1; n <= kDuplexModes; ++n) {
+                const double fn = n * fd;
+                if (fn > 0.45 * fs) break;
+                const double r = std::exp(-sg * T);
+                const double th = 2 * kPi * fn * T;
+                const double wd = 2 * kPi * fn;
+                const double sgnN = (n & 1) ? -1.0 : 1.0;
+                const double Gv = 2.0 * sgnN / (n * kPi);
+                const int j = dc.numModes++;
+                dc.a1[j] = float(2 * r * std::cos(th));
+                dc.a2[j] = float(-r * r);
+                dc.bv1[j] = float(T * Gv);
+                dc.bv2[j] = float(-T * Gv * r * (std::cos(th) + sg / wd * std::sin(th)));
+                // all strings of the chorus have their own segment
+                dc.cB[j] = float(-ns * ph.tension * (n * kPi / Ld) * sgnN);
+            }
+            dc.freq = float(fd);
+        }
     }
 
     // ---- Soundboard low band: orthotropic plate modes -------------------------
@@ -600,19 +628,20 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
         bc.a1[i] = float((2 * w * w - 2 * Kb * Kb) / a0);
         bc.a2[i] = float((Kb * Kb - 2 * sg * Kb + w * w) / a0);
         bc.freq[i] = float(f);
-        double e2 = 0, panAcc = 0;
+        double e2 = 0;
         for (int z = 0; z < kNumZones; ++z) {
             const double ph = std::sin(md.a * kPi * b.zoneX[z]) * std::sin(md.bb * kPi * b.zoneY[z]);
             bc.phi[i][z] = float(ph);
             e2 += ph * ph;
-            panAcc += ph * ph * b.zonePan[z];
         }
+        // Radiation efficiency below coincidence: odd-odd modes act as
+        // monopoles, the others as dipoles/quadrupoles. Each mode radiates
+        // from the zones in proportion to its shape energy there.
         const bool oddA = md.a & 1, oddB = md.bb & 1;
         const double eff = (oddA && oddB) ? 1.0 : ((oddA || oddB) ? 0.3 : 0.1);
         const double rad = eff / double(md.a * md.bb);
-        const double pan = e2 > 0 ? clampd(0.6 * panAcc / e2, -1, 1) : 0.0;
-        bc.radL[i] = float(rad * std::cos((pan + 1) * kPi * 0.25));
-        bc.radR[i] = float(rad * std::sin((pan + 1) * kPi * 0.25));
+        for (int z = 0; z < kNumZones; ++z)
+            bc.lowW[i][z] = float(e2 > 0 ? rad * double(bc.phi[i][z]) * bc.phi[i][z] / e2 : 0.0);
     }
     for (int z = 0; z < kNumZones; ++z) {
         double s = 0; int c = 0;
@@ -620,6 +649,17 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
             if (d.keys[k].zone == z) { s += 1.0 / d.keys[k].bridgeImpedance; ++c; }
         bc.zoneYR[z] = float(c ? s / c : 0.0);
     }
+
+    // ---- Radiation, case, lid, microphones, room ----------------------------
+    OutputDesignParams op;
+    op.fs = fs;
+    op.quality = p.quality;
+    op.lid = p.lid;
+    op.micPreset = p.micPreset;
+    op.micDistance = p.micDistance;
+    op.roomSize = p.roomSize;
+    op.reverbTime = p.reverbTime;
+    designOutput(d, op, out.out);
 }
 
 } // namespace aether

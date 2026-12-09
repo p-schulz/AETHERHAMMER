@@ -11,8 +11,10 @@
 #include <vector>
 
 #include "Analysis.h"
+#include "MidiFile.h"
 #include "Score.h"
 #include "aether/Engine.h"
+#include "aether/InstrumentFile.h"
 #include "aether/Rng.h"
 
 using namespace aether;
@@ -22,6 +24,9 @@ using namespace aether::tools;
 // ---- allocation counter --------------------------------------------------
 static std::atomic<bool> gCountAllocs{false};
 static std::atomic<long> gAllocs{0};
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete" // malloc/free pair is intended
+#endif
 void* operator new(std::size_t n) {
     if (gCountAllocs.load(std::memory_order_relaxed)) gAllocs.fetch_add(1);
     if (void* p = std::malloc(n ? n : 1)) return p;
@@ -60,6 +65,13 @@ static std::vector<float> mono(const std::vector<float>& L, const std::vector<fl
     return m;
 }
 
+// Physics measurements look at the strings, not at the hall or the action.
+static void dryRoom(Engine& e) {
+    e.setParam(ParamId::RoomOn, 0.0f);
+    for (ParamId p : {ParamId::NoiseKey, ParamId::NoiseHammer, ParamId::NoiseDamper, ParamId::NoisePedal})
+        e.setParam(p, 0.0f);
+}
+
 // ---- tests ---------------------------------------------------------------
 
 // Partial frequencies against f_n = n f0 sqrt(1 + B n^2) (rigid bridge, unison 0).
@@ -68,6 +80,7 @@ static void testPartials() {
     {
         // Design level: dispersion fit error of every waveguide key (Standard).
         Engine e;
+        dryRoom(e);
         e.prepare(kFs, 128);
         double worst = 0;
         int worstKey = -1;
@@ -81,6 +94,7 @@ static void testPartials() {
     }
     for (int key : {0, 15, 27, 39, 48, 55, 60, 63, 70, 80}) {
         Engine e;
+        dryRoom(e);
         e.setParam(ParamId::ChorusWidth, 0.0f);
         EngineOptions o;
         o.rigidBridge = true;
@@ -121,6 +135,7 @@ static void testDecay() {
     std::printf("[decay] T60 per partial vs. specification\n");
     for (int key : {15, 39, 51, 70}) {
         Engine e;
+        dryRoom(e);
         e.setParam(ParamId::ChorusWidth, 0.0f);
         EngineOptions o;
         o.rigidBridge = true;
@@ -157,6 +172,7 @@ static void testHammer() {
         double prevMs = 1e9, prevF = 0, prevC = 0, firstC = 0;
         for (int vel : {20, 50, 80, 110, 127}) {
             Engine e;
+        dryRoom(e);
             e.setParam(ParamId::BoardLevel, 0.0f); // brightness of the string/bridge signal only
             e.prepare(kFs, 128);
             Score s;
@@ -197,6 +213,7 @@ static void testTwoStageDecay() {
     std::printf("[unison] two-stage decay from bridge coupling\n");
     for (int key : {39, 75}) {
         Engine e;
+        dryRoom(e);
         e.setParam(ParamId::ChorusWidth, 0.3f);
         e.prepare(kFs, 128);
         const double f0 = e.activeCoefficients().keys[key].f0[0];
@@ -292,6 +309,385 @@ static void testPassivity() {
     CHECK(energy.back() < energy.front(), "energy did not decay");
 }
 
+
+// Global bridge bus: error of the sub-block coupling against the sample-exact
+// reference (sub-block 1 with prediction), with the pedal down so that every
+// string is coupled through the soundboard.
+static void testSubBlock() {
+    std::printf("[subblock] bus coupling error vs. sample-exact reference\n");
+    struct Result { std::vector<float> x; double f1 = 0, rate = 0, symp = 0; };
+    const int chord[] = {36, 48, 55, 60, 64};
+    auto run = [&](int D, int mode) {
+        Engine e;
+        EngineOptions o;
+        o.subBlock = D;
+        o.busMode = mode;
+        e.prepare(kFs, 128, o);
+        Score s;
+        s.cc(0.0, 64, 127);
+        for (int n : chord) s.note(0.05, n, 100, 0.3);
+        std::vector<float> L, R;
+        render(e, s, 3.5, L, R);
+        Result r;
+        r.x = mono(L, R);
+        const double fNom = e.activeCoefficients().keys[15].f0[0];
+        const auto sp = spectrum(r.x, size_t(0.5 * kFs), size_t(3.0 * kFs), size_t(1) << 19, kFs);
+        r.f1 = sp.peakFreq(fNom * 0.98, fNom * 1.02);
+        const double a1 = toneAmplitude(r.x, kFs, r.f1, 1.0, 0.5), a2 = toneAmplitude(r.x, kFs, r.f1, 3.0, 0.5);
+        r.rate = 20 * std::log10(a1 / a2) / 2.0;
+        for (int k = 0; k < kNumKeys; ++k) {
+            bool struck = false;
+            for (int n : chord) struck |= (k == n - kFirstMidiNote);
+            if (!struck) r.symp += e.chorusEnergy(k);
+        }
+        return r;
+    };
+    const Result ref = run(1, 2);
+    std::printf("  reference: C2 f1 %.4f Hz, decay %.2f dB/s, sympathetic energy %.3e\n", ref.f1, ref.rate, ref.symp);
+    std::printf("  mode       D   error (dB)   f1 (cent)   decay (%%)   symp (dB)\n");
+    const char* names[] = {"delayed", "predicted", "hybrid"};
+    for (int mode : {2, 1, 0}) {
+        for (int D : {1, 2, 4, 8, 16, 32}) {
+            if (mode == 2 && D == 1) continue;
+            const Result r = run(D, mode);
+            double num = 0, den = 0;
+            for (size_t i = size_t(0.05 * kFs); i < r.x.size(); ++i) {
+                const double d = double(r.x[i]) - ref.x[i];
+                num += d * d;
+                den += double(ref.x[i]) * ref.x[i];
+            }
+            const double err = 10 * std::log10(num / den + 1e-30);
+            const double cents = 1200 * std::log2(r.f1 / ref.f1);
+            const double decay = 100 * (r.rate / ref.rate - 1);
+            const double symp = 10 * std::log10(r.symp / ref.symp);
+            std::printf("  %-9s %3d   %9.1f   %+9.3f   %+8.2f   %+8.2f\n", names[mode], D, err,
+                        cents, decay, symp);
+            if (mode == 2 && (D == 8 || D == 16)) {
+                CHECK(err < -20.0, "sub-block %d: error %.1f dB", D, err);
+                CHECK(std::fabs(cents) < 0.1, "sub-block %d: f1 shift %.3f cent", D, cents);
+                CHECK(std::fabs(decay) < 1.0, "sub-block %d: decay rate off by %.2f %%", D, decay);
+                CHECK(std::fabs(symp) < 0.5, "sub-block %d: sympathetic energy off by %.2f dB", D, symp);
+            }
+        }
+    }
+}
+
+// Radiation, lid, microphones and room.
+static double rmsDb(const std::vector<float>& x, double t0, double t1) {
+    double e = 0;
+    const size_t a = size_t(t0 * kFs), b = std::min(x.size(), size_t(t1 * kFs));
+    for (size_t i = a; i < b; ++i) e += double(x[i]) * x[i];
+    return 10 * std::log10(e / double(std::max<size_t>(1, b - a)) + 1e-30);
+}
+
+static void testOutputChain() {
+    std::printf("[output] lid, microphones, room\n");
+    auto renderWith = [](std::initializer_list<std::pair<ParamId, float>> ps, const Score& s, double secs) {
+        Engine e;
+        for (auto& p : ps) e.setParam(p.first, p.second);
+        e.prepare(kFs, 128);
+        std::vector<float> L, R;
+        render(e, s, secs, L, R);
+        return mono(L, R);
+    };
+    Score chord;
+    for (int n : {48, 55, 60, 64, 67}) chord.note(0.05, n, 100, 0.8);
+
+    // distance law (no room): 1.5 m -> 6 m should lose about 12 dB
+    {
+        const auto nearX = renderWith({{ParamId::RoomOn, 0}, {ParamId::MicDistance, 1.5f}}, chord, 1.0);
+        const auto farX = renderWith({{ParamId::RoomOn, 0}, {ParamId::MicDistance, 6.0f}}, chord, 1.0);
+        const double d = rmsDb(farX, 0.1, 0.9) - rmsDb(nearX, 0.1, 0.9);
+        std::printf("  ORTF 1.5 m -> 6 m: %+.1f dB (1/r: -12.0 dB)\n", d);
+        CHECK(d < -8.0 && d > -16.0, "distance law: %+.1f dB", d);
+    }
+    // lid: closed is quieter and darker than open
+    {
+        const auto open = renderWith({{ParamId::RoomOn, 0}, {ParamId::Lid, 2}}, chord, 1.0);
+        const auto closed = renderWith({{ParamId::RoomOn, 0}, {ParamId::Lid, 0}}, chord, 1.0);
+        const double dl = rmsDb(closed, 0.1, 0.9) - rmsDb(open, 0.1, 0.9);
+        const double c0 = spectralCentroid(open, size_t(0.1 * kFs), size_t(0.8 * kFs), kFs);
+        const double c1 = spectralCentroid(closed, size_t(0.1 * kFs), size_t(0.8 * kFs), kFs);
+        std::printf("  lid closed vs open: %+.1f dB, centroid %.0f -> %.0f Hz\n", dl, c0, c1);
+        CHECK(dl < -3.0, "closed lid only %+.1f dB", dl);
+        CHECK(c1 < c0, "closed lid not darker");
+    }
+    // reverberation time of the room tail after short treble notes
+    for (float T : {1.0f, 3.0f}) {
+        Score s;
+        for (int n : {79, 84, 88}) s.note(0.05, n, 110, 0.15);
+        const auto x = renderWith({{ParamId::ReverbTime, T}, {ParamId::MicDistance, 6.0f}}, s, 0.6 + 2.0 * T);
+        // Schroeder integral from 0.5 s on (strings damped by then)
+        const size_t a = size_t(0.5 * kFs);
+        std::vector<double> edc(x.size() - a);
+        double acc = 0;
+        for (size_t i = x.size(); i-- > a;) { acc += double(x[i]) * x[i]; edc[i - a] = acc; }
+        double t5 = -1, t25 = -1;
+        for (size_t i = 0; i < edc.size(); ++i) {
+            const double db = 10 * std::log10(edc[i] / edc[0]);
+            if (t5 < 0 && db < -5) t5 = double(i) / kFs;
+            if (t25 < 0 && db < -25) { t25 = double(i) / kFs; break; }
+        }
+        const double t60 = t25 > t5 && t5 >= 0 ? 3.0 * (t25 - t5) : 0.0;
+        std::printf("  reverb time %.1f s: measured T60 %.2f s\n", T, t60);
+        CHECK(t60 > 0.8 * T && t60 < 1.25 * T, "room T60 %.2f s for %.1f s", t60, T);
+    }
+    // switching the room off removes the tail
+    {
+        Score s;
+        s.note(0.05, 84, 110, 0.15);
+        const auto wet = renderWith({}, s, 1.5);
+        const auto dry = renderWith({{ParamId::RoomOn, 0}}, s, 1.5);
+        const double d = rmsDb(dry, 0.8, 1.4) - rmsDb(wet, 0.8, 1.4);
+        std::printf("  tail 0.8-1.4 s, room off vs on: %+.1f dB\n", d);
+        CHECK(d < -20.0, "room off still leaves a tail (%+.1f dB)", d);
+    }
+    // a lid change while a note sounds crossfades without a click
+    {
+        Engine e;
+        e.setParam(ParamId::RoomOn, 0.0f);
+        e.prepare(kFs, 128);
+        Score s;
+        s.note(0.02, 45, 110, 2.0);
+        std::vector<float> L, R;
+        const int block = 128;
+        std::vector<float> bl(block), br(block);
+        std::vector<Event> evs;
+        size_t ei = 0;
+        s.sort();
+        for (size_t pos = 0; pos < size_t(1.2 * kFs); pos += block) {
+            if (pos == size_t(0.6 * kFs) / block * block) {
+                e.setParam(ParamId::Lid, 0.0f);
+                e.updateCoefficients();
+            }
+            evs.clear();
+            while (ei < s.events.size() && size_t(s.events[ei].time * kFs) < pos + block) {
+                Event ev = s.events[ei].ev;
+                const size_t at = size_t(s.events[ei].time * kFs);
+                ev.frame = uint32_t(at > pos ? at - pos : 0);
+                evs.push_back(ev);
+                ++ei;
+            }
+            e.process(bl.data(), br.data(), block, evs.data(), int(evs.size()));
+            L.insert(L.end(), bl.begin(), bl.end());
+        }
+        auto maxJump = [&](double t0, double t1) {
+            double m = 0;
+            for (size_t i = size_t(t0 * kFs) + 2; i < size_t(t1 * kFs); ++i)
+                m = std::max(m, std::fabs(double(L[i]) - 2.0 * L[i - 1] + L[i - 2]));
+            return m;
+        };
+        const double before = maxJump(0.45, 0.59), during = maxJump(0.59, 0.70);
+        std::printf("  lid change during a note: max 2nd difference %.2e (before %.2e)\n", during, before);
+        CHECK(during < 2.0 * before, "click at lid change (%.2e vs %.2e)", during, before);
+    }
+}
+
+// Renders with the given parameters (room off) and returns the mono mix.
+static std::vector<float> renderDry(std::initializer_list<std::pair<ParamId, float>> ps, const Score& s, double secs) {
+    Engine e;
+    e.setParam(ParamId::RoomOn, 0.0f);
+    for (auto& p : ps) e.setParam(p.first, p.second);
+    e.prepare(kFs, 128);
+    std::vector<float> L, R;
+    render(e, s, secs, L, R);
+    return mono(L, R);
+}
+
+static std::vector<float> diff(const std::vector<float>& a, const std::vector<float>& b) {
+    std::vector<float> d(a.size());
+    for (size_t i = 0; i < a.size(); ++i) d[i] = a[i] - b[i];
+    return d;
+}
+
+static void testActionNoise() {
+    std::printf("[noise] key, key bed, back check, damper, pedal\n");
+    const std::pair<ParamId, float> off[] = {{ParamId::NoiseKey, 0}, {ParamId::NoiseHammer, 0},
+                                             {ParamId::NoiseDamper, 0}, {ParamId::NoisePedal, 0}};
+    // A forte C4, released after 0.6 s: each noise against the note itself.
+    Score s;
+    s.note(0.05, 60, 110, 0.6);
+    const auto quiet = renderDry({off[0], off[1], off[2], off[3]}, s, 1.2);
+    const double note = rmsDb(quiet, 0.05, 0.35);
+    struct Case { const char* name; ParamId p; double t0, t1, lo, hi; };
+    const Case cases[] = {
+        {"key + key bed", ParamId::NoiseKey, 0.04, 0.25, -50, -28},
+        {"back check", ParamId::NoiseHammer, 0.04, 0.25, -60, -30},
+        {"damper (release)", ParamId::NoiseDamper, 0.64, 0.9, -70, -25},
+    };
+    for (const Case& c : cases) {
+        std::vector<std::pair<ParamId, float>> ps(std::begin(off), std::end(off));
+        for (auto& p : ps) if (p.first == c.p) p.second = 1.0f;
+        Engine e;
+        e.setParam(ParamId::RoomOn, 0.0f);
+        for (auto& p : ps) e.setParam(p.first, p.second);
+        e.prepare(kFs, 128);
+        std::vector<float> L, R;
+        render(e, s, 1.2, L, R);
+        const auto d = diff(mono(L, R), quiet);
+        const double rel = rmsDb(d, c.t0, c.t1) - note;
+        std::printf("  %-17s %+6.1f dB below the note's first 0.3 s\n", c.name, rel);
+        CHECK(rel > c.lo && rel < c.hi, "%s at %+.1f dB", c.name, rel);
+    }
+    // Pedal alone: silent without noise, audible with it, still quiet.
+    Score ped;
+    ped.cc(0.1, 64, 127);
+    ped.cc(1.0, 64, 0);
+    const auto pedOff = renderDry({off[0], off[1], off[2], off[3]}, ped, 1.5);
+    const auto pedOn = renderDry({{ParamId::NoisePedal, 1}, {ParamId::NoiseDamper, 1}}, ped, 1.5);
+    double peak0 = 0, peak1 = 0;
+    for (float v : pedOff) peak0 = std::max(peak0, double(std::fabs(v)));
+    for (float v : pedOn) peak1 = std::max(peak1, double(std::fabs(v)));
+    const double press = rmsDb(pedOn, 0.1, 0.5) - note, release = rmsDb(pedOn, 1.0, 1.4) - note;
+    std::printf("  pedal press %+.1f dB, release %+.1f dB, peak %.1f dBFS (noise off: %.1e)\n", press, release,
+                20 * std::log10(peak1 + 1e-30), peak0);
+    CHECK(peak0 == 0.0, "pedal without noise is not silent (%.2e)", peak0);
+    CHECK(press > -60 && press < -15, "pedal press at %+.1f dB", press);
+    CHECK(release > -70 && release < -15, "pedal release at %+.1f dB", release);
+    // A pedal press while strings ring: the damper lift kicks the strings.
+    Score held;
+    for (int n : {36, 43, 48}) held.silent(0.0, n);
+    held.note(0.05, 60, 90, 2.0);
+    held.cc(0.6, 64, 127);
+    const auto kick0 = renderDry({off[0], off[1], off[2], off[3]}, held, 1.2);
+    const auto kick1 = renderDry({{ParamId::NoiseDamper, 1}}, held, 1.2);
+    const double kick = rmsDb(diff(kick1, kick0), 0.6, 1.1) - note;
+    std::printf("  damper lift with held keys: %+.1f dB\n", kick);
+    CHECK(kick > -80 && kick < -20, "damper lift at %+.1f dB", kick);
+}
+
+// The rear duplex segment rings at about ratio x f0 and follows its parameter.
+static void testDuplex() {
+    std::printf("[duplex] rear string segment\n");
+    const int midi = 76, key = midi - 21;
+    Score s;
+    s.note(0.05, midi, 110, 1.5);
+    auto withDuplex = [&](float g, double* fd) {
+        Engine e;
+        dryRoom(e);
+        e.setParam(ParamId::Duplex, g);
+        e.prepare(kFs, 128);
+        if (fd) *fd = e.activeCoefficients().keys[key].duplex.freq;
+        std::vector<float> L, R;
+        render(e, s, 1.0, L, R);
+        return mono(L, R);
+    };
+    double fd = 0;
+    const auto x0 = withDuplex(0.0f, &fd);
+    const auto x1 = withDuplex(1.0f, nullptr);
+    const double f0 = 440.0 * std::pow(2.0, (midi - 69) / 12.0);
+    const double a0 = toneAmplitude(x0, kFs, fd, 0.3, 0.2), a1 = toneAmplitude(x1, kFs, fd, 0.3, 0.2);
+    const double rel = rmsDb(diff(x1, x0), 0.05, 0.6) - rmsDb(x0, 0.05, 0.6);
+    std::printf("  E5: duplex at %.0f Hz (%.2f f0), tone at fd %.1e -> %.1e, difference %+.1f dB\n", fd, fd / f0,
+                a0, a1, rel);
+    CHECK(fd / f0 > 2.8 && fd / f0 < 4.3, "duplex ratio %.2f", fd / f0);
+    CHECK(a1 > 1.4 * a0, "duplex parameter does not raise fd (%.2e -> %.2e)", a0, a1);
+    CHECK(rel > -50 && rel < -12, "duplex difference %+.1f dB", rel);
+}
+
+// Standard MIDI File reader: tempo map across tracks, running status,
+// note-on with velocity 0 as note-off, pedal controllers.
+static void testMidiFile() {
+    std::printf("[midi] standard MIDI file reader\n");
+    const std::vector<uint8_t> smf = {
+        'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 1, 0, 2, 0x01, 0xe0, // format 1, 2 tracks, 480 ticks/quarter
+        'M', 'T', 'r', 'k', 0, 0, 0, 19,
+        0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20,               // 120 bpm
+        0x87, 0x40, 0xff, 0x51, 0x03, 0x03, 0xd0, 0x90,         // tick 960: 240 bpm
+        0x00, 0xff, 0x2f, 0x00,
+        'M', 'T', 'r', 'k', 0, 0, 0, 25,
+        0x00, 0x90, 60, 100,                                    // tick 0: C4 on
+        0x83, 0x60, 60, 0,                                      // tick 480: running status, velocity 0 = off
+        0x00, 0xb0, 64, 127,                                    // sustain down
+        0x00, 0xb0, 7, 90,                                      // volume: dropped
+        0x87, 0x40, 0x90, 64, 80,                               // tick 1440: E4 on
+        0x00, 0xff, 0x2f, 0x00,
+    };
+    Score sc;
+    std::string err;
+    CHECK(parseMidi(smf, sc, &err), "parse failed: %s", err.c_str());
+    CHECK(sc.events.size() == 4, "%zu events", sc.events.size());
+    if (sc.events.size() == 4) {
+        const auto& e = sc.events;
+        CHECK(e[0].ev.type == EventType::NoteOn && e[0].ev.data1 == 60 && e[0].ev.data2 == 100 && e[0].time == 0.0,
+              "first event");
+        CHECK(e[1].ev.type == EventType::NoteOff && std::fabs(e[1].time - 0.5) < 1e-9, "note-off at %.4f s", e[1].time);
+        CHECK(e[2].ev.type == EventType::Controller && e[2].ev.data1 == 64 && e[2].ev.data2 == 127, "sustain");
+        CHECK(e[3].ev.data1 == 64 && std::fabs(e[3].time - 1.25) < 1e-9, "tempo map: %.4f s (1.25)", e[3].time);
+    }
+    Score bad;
+    CHECK(!parseMidi({'R', 'I', 'F', 'F'}, bad), "garbage accepted");
+}
+
+// Instrument override files: curves, derived inharmonicity, tuning offset,
+// board/case fields, and rejection of malformed documents.
+static void testInstrumentFile() {
+    std::printf("[instrument] override file\n");
+    const InstrumentDesc base = makeConcertGrand();
+    InstrumentDesc d = base;
+    std::string err;
+    const char* doc = R"({
+        "schema": 1, "name": "test",
+        "keys": {
+            "t60Fund": {"scale": [[0, 0.5], [87, 2.0]]},
+            "hammer.mass": {"set": [[39, 0.009]]},
+            "tuneCents": {"add": [[0, -10], [87, 10]]},
+            "B": {"scale": [[0, 1.5], [87, 1.5]]},
+            "damperT60": 0.2
+        },
+        "board": {"lossFactor": 0.02},
+        "case": {"caseModeHz": [100, 160, 250, 370, 560, 870]}
+    })";
+    CHECK(applyInstrumentOverride(d, doc, &err), "override rejected: %s", err.c_str());
+    CHECK(d.name == "test", "name");
+    CHECK(std::fabs(d.keys[0].t60Fund - 0.5 * base.keys[0].t60Fund) < 1e-9, "scale at key 0");
+    // scale curves interpolate in log space
+    CHECK(std::fabs(d.keys[43].t60Fund / base.keys[43].t60Fund - std::pow(0.5, 1 - 43.0 / 87) * std::pow(2.0, 43.0 / 87)) < 1e-9,
+          "scale interpolation");
+    CHECK(d.keys[0].hammer.mass == 0.009 && d.keys[87].hammer.mass == 0.009, "single anchor holds everywhere");
+    CHECK(std::fabs(d.keys[87].tuneCents - 10) < 1e-12 && std::fabs(d.keys[0].tuneCents + 10) < 1e-12, "add");
+    double worstB = 0;
+    for (int k = 0; k < kNumKeys; ++k)
+        worstB = std::max(worstB, std::fabs(nominalB(d.keys[k]) / nominalB(base.keys[k]) - 1.5));
+    CHECK(worstB < 1e-6, "B target missed by %.2e", worstB);
+    CHECK(d.keys[60].damperT60 == 0.2 && d.board.lossFactor == 0.02 && d.caseSpec.caseModeHz[0] == 100, "plain values");
+    // the tuning offset reaches the designed string frequencies
+    {
+        Engine a, b;
+        b.setInstrument(d);
+        a.prepare(kFs, 128);
+        b.prepare(kFs, 128);
+        auto mean = [](const KeyCoeffs& kc) { double f = 0; for (int i = 0; i < kc.numStrings; ++i) f += kc.f0[i]; return f / kc.numStrings; };
+        // B changes the stretch too; compare the offset against the B-only file
+        InstrumentDesc onlyB = base;
+        CHECK(applyInstrumentOverride(onlyB, R"({"keys": {"B": {"scale": [[0, 1.5]]}}})", &err), "%s", err.c_str());
+        Engine c;
+        c.setInstrument(onlyB);
+        c.prepare(kFs, 128);
+        const double cents = 1200 * std::log2(mean(b.activeCoefficients().keys[87]) / mean(c.activeCoefficients().keys[87]));
+        std::printf("  key 87 tuning offset %+.3f cents (10)\n", cents);
+        CHECK(std::fabs(cents - 10) < 0.01, "tuneCents %+.3f", cents);
+        CHECK(std::fabs(b.activeCoefficients().keys[40].B / a.activeCoefficients().keys[40].B - 1.5) < 0.02, "designed B");
+    }
+    const char* bad[] = {
+        R"({"keys": {"t60fund": 3}})",                       // typo
+        R"({"keys": {"t60Fund": {"scale": [[10, 1], [5, 2]]}}})", // keys not increasing
+        R"({"keys": {"t60Fund": {"scale": [[0, -1]]}}})",       // negative scale
+        R"({"keys": {"t60Fund": {"add": [[0, -100]]}}})",       // non-positive result
+        R"({"board": {"firstModeHz": "x"}})",
+        R"({"case": {"caseModeHz": [1, 2]}})",
+        R"({"schema": 2})",
+        R"({"keys": {"t60Fund": 3})",                          // unterminated
+        R"({"kees": {}})",
+    };
+    for (const char* b : bad) {
+        InstrumentDesc x = base;
+        const bool ok = applyInstrumentOverride(x, b, &err);
+        CHECK(!ok, "accepted: %s", b);
+        CHECK(x.keys[30].t60Fund == base.keys[30].t60Fund, "rejected document still changed the instrument");
+    }
+}
+
 static void testDeterminism() {
     std::printf("[determinism] two renders are bit identical\n");
     std::vector<float> a, b, R;
@@ -357,7 +753,10 @@ int main(int argc, char** argv) {
         {"hammer", testHammer},         {"unison", testTwoStageDecay},
         {"sympathetic", testSympathetic}, {"passivity", testPassivity},
         {"determinism", testDeterminism}, {"realtime", testNoAllocation},
-        {"state", testStateAndParams},
+        {"state", testStateAndParams},  {"subblock", testSubBlock},
+        {"output", testOutputChain},    {"noise", testActionNoise},
+        {"duplex", testDuplex},         {"midi", testMidiFile},
+        {"instrument", testInstrumentFile},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

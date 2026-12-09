@@ -25,6 +25,10 @@ jobs:
         run: |
           ./build/plugin/tools/render/aether-render --scenario c4 --out c4.wav
           python3 tools/python/analyze.py partials c4.wav --midi 60
+      - name: Reference comparison pipeline
+        run: python3 tools/python/refcompare.py --renderer ./build/plugin/tools/render/aether-render selftest --quick
+      - name: Instrument measurement round trip
+        run: python3 tools/python/measure.py --renderer ./build/plugin/tools/render/aether-render selftest --step 6
 
   uconsole:
     runs-on: ubuntu-24.04

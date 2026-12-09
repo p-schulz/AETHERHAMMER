@@ -1,0 +1,12 @@
+{
+  "_comment": "Stage 1: microphones and room. Run on a whole piece; instrument parameters stay at their defaults.",
+  "params": {
+    "mic_distance": [1.0, 8.0, 3.0],
+    "reverb_time":  [0.5, 4.0, 1.8],
+    "room_size":    [0.0, 1.0, 0.5],
+    "board_level":  [0.5, 2.0, 1.0]
+  },
+  "fixed": {"room_on": 1, "mic_preset": 2, "lid": 2},
+  "weights": {"ltas": 1.0, "spectro": 1.0, "free_decay": 2.0, "brightness": 0.3, "vel_slope": 0.0, "decay": 0.0},
+  "maxfev": 80
+}

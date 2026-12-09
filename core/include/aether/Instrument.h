@@ -34,6 +34,10 @@ struct KeySpec {
     bool   hasDamper     = true;
     double damperT60     = 0.25;    // s, decay with damper fully on the string
     double unisonCents   = 0.6;     // base spread of unison detuning (scaled by Chorus Width)
+    // Rear duplex: free segment between bridge and hitch pin (0 = none).
+    double duplexRatio   = 0.0;     // segment fundamental / string fundamental (= L / L_duplex)
+    double duplexT60     = 0.5;     // s, felt and hitch-pin losses
+    double tuneCents     = 0.0;     // tuner's offset on top of the computed stretch
 };
 
 struct BoardSpec {
@@ -45,14 +49,35 @@ struct BoardSpec {
     double modalMass     = 20.0;   // kg, effective at the bridge (ribs, bridge mass)
     double zoneX[kNumZones] = {0.78, 0.56, 0.38, 0.20};
     double zoneY[kNumZones] = {0.66, 0.48, 0.36, 0.28};
-    double zonePan[kNumZones] = {-0.8, -0.3, 0.25, 0.75}; // player's perspective
     unsigned seed = 0x5eedb0a2u;
+};
+
+// Case, lid and radiation geometry. Piano frame: x from the bass side (left,
+// player's view) to the treble side, y from the keyboard front edge towards
+// the tail, z up from the floor. Units: m, Hz.
+struct CaseSpec {
+    double width       = 1.57;   // x extent of the case
+    double length      = 2.74;   // y extent (concert grand)
+    double boardHeight = 0.72;   // soundboard above the floor
+    double rimHeight   = 1.00;   // top of the rim = lid hinge height
+    double lidFrontY   = 0.40;   // lid covers y in [lidFrontY, length]
+    double lidAngleDeg[3] = {0.0, 13.0, 32.0}; // closed, short stick, long stick
+    // Radiating patches of the soundboard around the bridge zones.
+    double zoneX[kNumZones] = {0.42, 0.72, 0.98, 1.24};
+    double zoneY[kNumZones] = {2.05, 1.40, 0.95, 0.62};
+    double caseX = 0.80, caseY = 1.30, caseZ = 0.50; // rim/frame radiation centre
+    double caseModeHz[kNumCaseModes] = {98, 162, 245, 370, 560, 870};
+    double caseModeQ[kNumCaseModes]  = {14, 18, 20, 22, 25, 25};
+    double caseFromBoard = 0.02;  // rim excitation by the soundboard (relative)
+    double highBandLoHz = 250, highBandHiHz = 16000; // resonator bank range
+    unsigned seed = 0xca5e0123u;
 };
 
 struct InstrumentDesc {
     std::string name = "Concert Grand";
     std::array<KeySpec, kNumKeys> keys{};
     BoardSpec board;
+    CaseSpec  caseSpec;
 };
 
 // Parametric concert grand (lengths, wire gauges, hammers, losses).

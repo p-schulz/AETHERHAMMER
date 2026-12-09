@@ -5,6 +5,7 @@
 
 #include "aether/Config.h"
 #include "aether/Instrument.h"
+#include "aether/Output.h"
 #include "aether/Params.h"
 
 namespace aether {
@@ -45,6 +46,17 @@ struct ModalString {
     std::array<float, kMaxStringModes> cB{};      // q -> bridge force
 };
 
+// Rear duplex segment: modes driven by the bridge velocity, force back into
+// the bridge zone (two modes, all strings of the chorus combined).
+constexpr int kDuplexModes = 2;
+struct DuplexCoeffs {
+    int   numModes = 0;
+    float a1[kDuplexModes]{}, a2[kDuplexModes]{};
+    float bv1[kDuplexModes]{}, bv2[kDuplexModes]{};
+    float cB[kDuplexModes]{};
+    float freq = 0;     // segment fundamental (info)
+};
+
 struct KeyCoeffs {
     StringModel model = StringModel::Waveguide;
     int   numStrings = 1;
@@ -68,6 +80,7 @@ struct KeyCoeffs {
     ModalString modal[kMaxStringsPerKey];
     // hammer
     HammerCoeffs hammer;
+    DuplexCoeffs duplex;
 };
 
 struct BoardCoeffs {
@@ -77,7 +90,8 @@ struct BoardCoeffs {
     std::array<float, kMaxBoardModes> b0{}, a1{}, a2{};
     std::array<float, kMaxBoardModes> freq{};
     std::array<std::array<float, kNumZones>, kMaxBoardModes> phi{};
-    std::array<float, kMaxBoardModes> radL{}, radR{};
+    // Low-band radiation of each mode, distributed over the zone sources.
+    std::array<std::array<float, kNumZones>, kMaxBoardModes> lowW{};
     float zoneYR[kNumZones]{};
 };
 
@@ -92,6 +106,12 @@ struct DesignParams {
     double intonation[3] = {0, 0, 0}; // bass, mid, treble
     int    modalFromKey = 64;          // keys >= this use modal strings
     bool   rigidBridge = false;        // test mode: no bridge coupling at all
+    // radiation, microphones, room
+    int    lid = 2;
+    int    micPreset = 2;
+    double micDistance = 3.0;
+    double roomSize = 0.5;
+    double reverbTime = 1.8;
 };
 
 // Cache of the (expensive) dispersion fits, keyed by pitch, B and budget.
@@ -112,6 +132,7 @@ struct CoeffSet {
     Quality quality = Quality::Standard;
     std::array<KeyCoeffs, kNumKeys> keys{};
     BoardCoeffs board;
+    OutputCoeffs out;
     unsigned generation = 0;
 };
 

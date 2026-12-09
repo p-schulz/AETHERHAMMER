@@ -15,6 +15,17 @@ constexpr int kMaxBoardModes    = 128;  // low-band soundboard modes
 constexpr int kMaxSubBlock      = 32;   // global bridge bus delay / sub-block length
 constexpr int kMaxHostBlock     = 2048; // Phosphor sends blocks up to 2048 frames
 
+// Radiation, case, microphones, room
+constexpr int kNumSources       = kNumZones + 1; // radiating bridge zones + case/rim
+constexpr int kCaseSource       = kNumZones;
+constexpr int kMaxMics          = 4;
+constexpr int kPathsPerSource   = 3;    // direct (or diffracted), lid reflection, floor reflection
+constexpr int kMaxPathsPerMic   = kNumSources * kPathsPerSource;
+constexpr int kMaxBankSections  = 64;   // high-band soundboard resonator bank
+constexpr int kNumCaseModes     = 6;    // rim / frame resonances
+constexpr int kNumErTaps        = 5;    // first-order wall images (floor handled per path)
+constexpr int kMaxFdnLines      = 16;
+
 enum class Quality : int { Eco = 0, Standard = 1, High = 2 };
 enum class StringModel : uint8_t { Waveguide = 0, Modal = 1 };
 

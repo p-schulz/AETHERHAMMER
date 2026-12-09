@@ -16,6 +16,8 @@
 #include "aether/Design.h"
 #include "aether/Events.h"
 #include "aether/Instrument.h"
+#include "aether/Noise.h"
+#include "aether/Output.h"
 #include "aether/Params.h"
 
 namespace aether {
@@ -25,6 +27,12 @@ struct EngineOptions {
     int  modalFromKey = 64;     // keys >= this use modal strings (64 = C6)
     bool rigidBridge = false;   // test mode: strings terminate on a rigid bridge, no soundboard
     bool sleepEnabled = true;
+    // Global bridge bus (how strings see the soundboard velocity):
+    //  0 Delayed:   board velocity delayed by one sub-block.
+    //  1 Predicted: zero-input response of the board over the sub-block, exact
+    //               for all forces before it; in-block forces are dropped.
+    //  2 Hybrid:    predicted + the dropped in-block part, one sub-block late.
+    int busMode = 2;
     // Plugin use: prepare() does not design coefficients; process() outputs
     // silence until the control thread has published the first set.
     bool deferDesign = false;
@@ -79,7 +87,7 @@ public:
     const InstrumentDesc& instrument() const { return desc_; }
     double sampleRate() const { return fs_; }
 
-private:
+    // Internal state, public only for the DSP helpers in Engine.cpp.
     struct Hammer {
         bool   active = false;
         bool   contact = false;
@@ -94,6 +102,9 @@ private:
         int    contactSamples = 0;
         int    lastContactSamples = 0;
         double lastPeakF = 0;
+        bool   released = false;  // main contact just ended (back-check noise)
+        double releaseV = 0;      // hammer velocity at that moment (m/s, < 0)
+        int    releaseAt = -1;    // sample of the release inside the sub-block
     };
 
     struct Chorus {
@@ -122,21 +133,31 @@ private:
         float  damper = 1;        // 1 = damper fully on the strings
         float  damperTarget = 1;
         float  damperRate = 0;    // per sample
+        // damper lift kick (string-side action noise)
+        int    kickDelay = -1;    // samples until the kick starts, -1 = none
+        int    kickT = 0;
+        float  kickAmp = 0;       // N
+        // rear duplex segment
+        float  dq1[kDuplexModes]{}, dq2[kDuplexModes]{};
+        float  dv1 = 0, dv2 = 0;
     };
+
+private:
 
     void applyEvent(const Event& e);
     void noteOn(int key, int velocity);
     void noteOff(int key, int releaseVelocity);
     void keyDownSilent(int key);
-    void updateDamperTargets();
+    void updateDamperTargets(bool pedalLift = false);
+    void prepareStringNoise(int key, int n, float* extF);
     void wake(int key);
     void sleep(int key);
     void processSubBlock(int start, int n, float* outL, float* outR);
-    void processWaveguide(int key, int n, float sympGain);
-    void processModal(int key, int n, float sympGain);
+    void processWaveguide(int key, int n, float sympGain, const float* extF, float duplexBridge, float duplexRad);
+    void processModal(int key, int n, float sympGain, const float* extF, float duplexBridge, float duplexRad);
     double hammerStep(Hammer& h, const HammerCoeffs& hc, double ysPred, double compliance);
     void swapCoefficientsIfReady();
-    void onCoefficientsChanged();
+    void onCoefficientsChanged(bool crossfade);
     DesignParams designParamsFromCurrent() const;
     float readVb(int zone, int age) const;
 
@@ -174,10 +195,22 @@ private:
     int   vbPos_ = 0;           // next write index
     float vbPeak_[kNumZones]{}; // last sub-block peak, for waking sleeping strings
     float zoneF_[kNumZones][kMaxSubBlock]{};
+    float zoneRad_[kNumZones][kMaxSubBlock]{}; // radiation-only bridge force (duplex)
+    float vbPred_[kNumZones][kMaxSubBlock]{}; // bus velocity seen by the strings in the current sub-block
+    float ziPred_[kNumZones][kMaxSubBlock]{};  // zero-input board velocity over the sub-block
+    float resRing_[kNumZones][kVbRing]{};      // actual - predicted board velocity (hybrid bus)
 
-    // output radiation filters (per zone high band)
-    float hpX1_[kNumZones]{}, hpY1_[kNumZones]{}, lpY1_[kNumZones]{};
-    float hpA_ = 0, lpA_ = 0;
+    // radiation, case, microphones, room
+    OutputStage output_;
+    float lowZ_[kNumZones][kMaxSubBlock]{};
+    float hiX_[kNumZones][kMaxSubBlock]{};
+    float caseX_[kMaxSubBlock]{};
+    // action noises
+    ActionNoise noise_;
+    float caseDirect_[kMaxSubBlock]{}, caseNoiseX_[kMaxSubBlock]{}, boardNoiseF_[kMaxSubBlock]{};
+    float extF_[kMaxSubBlock]{};
+    int   samplesSinceSustain_ = 0;
+    float tmpL_[kMaxSubBlock]{}, tmpR_[kMaxSubBlock]{};
     float outGainSmoothed_ = 1;
 
     // pedals

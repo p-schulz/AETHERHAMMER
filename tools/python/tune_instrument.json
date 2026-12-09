@@ -1,0 +1,14 @@
+{
+  "_comment": "Stage 2: hammers, velocity curve and duplex, with the stage-1 room values copied into 'fixed'.",
+  "params": {
+    "vel_curve":    [0.5, 2.5, 1.0],
+    "inton_bass":   [-1.0, 1.0, 0.0],
+    "inton_mid":    [-1.0, 1.0, 0.0],
+    "inton_treble": [-1.0, 1.0, 0.0],
+    "strike_point": [0.8, 1.2, 1.0],
+    "duplex":       [0.0, 1.0, 0.5]
+  },
+  "fixed": {"room_on": 1, "mic_preset": 2, "lid": 2, "mic_distance": 3.0, "reverb_time": 1.8, "room_size": 0.5},
+  "weights": {"ltas": 0.5, "spectro": 0.5, "free_decay": 0.0, "brightness": 1.5, "vel_slope": 1.0, "decay": 1.0},
+  "maxfev": 150
+}

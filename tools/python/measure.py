@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""Measure a reference piano from single-note recordings and fit the
+AETHERHAMMER instrument description to it (numpy + scipy only).
+
+Every quantity is measured twice with the same code: on the reference
+recordings and on AETHERHAMMER renders of exactly the same notes (same key,
+velocity, hold time). The instrument override is corrected by the ratio
+reference / render, smoothed across keys. Estimator bias therefore cancels.
+Later iterations divide the correction by the sensitivity measured in the
+previous one (secant step), which absorbs interactions such as B changing
+the stretch or the bridge sharing the decay with the string losses.
+
+Measured per note
+  f1, B         partial frequencies, stiff-string fit
+  t60Fund       late (aftersound) decay at f0, from a loss fit over partials
+  t60High       decay at 3 kHz from a rate-vs-f^2 fit over the partials up to
+                6 kHz (drives t60At4k)
+  beatCents     beat rates of the partials (report only: in the model they
+                come from bridge coupling as much as from unison detuning)
+  strikeRatio   comb-filter notches in the initial partial levels
+  damperT60     decay after the key is released (needs a release time while the
+                note is still well above the noise: hold about 1 s)
+  duplexRatio   strongest non-partial peak between 2.5 and 4.6 f1 (report only)
+
+Subcommands
+  scan      directory of samples -> manifest CSV (names like C4, Db5, A#0,
+            dynamics pp..ff or Salamander v1..v16); check it by hand
+  analyze   manifest -> measurements JSON (with a per-note table)
+  fit       manifest (+ optional base instrument) -> instrument override JSON
+  selftest  render a reference from a known instrument, fit it back
+
+Manifest CSV columns: file, midi, vel (or dyn), start, release, end.
+start/release/end are seconds in the file (start = rough onset, optional);
+without release the damper is not measured. Files: WAV (any rate/width) or
+AIFF; convert FLAC first (ffmpeg -i x.flac x.wav).
+
+Examples
+  python3 tools/python/measure.py scan samples/ --out notes.csv
+  python3 tools/python/measure.py fit notes.csv --out calibrated.json
+  aether-render --instrument calibrated.json --scenario scale --out check.wav
+"""
+import argparse
+import csv
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+from scipy.io import wavfile
+from scipy.optimize import least_squares
+from scipy.ndimage import uniform_filter1d
+from scipy.signal import butter, sosfiltfilt
+
+FS = 48000
+LN1000 = np.log(1000.0)
+DYN_VEL = {"ppp": 20, "pp": 30, "p": 45, "mp": 60, "mf": 75, "f": 95, "ff": 112, "fff": 125}
+NOTE_RE = re.compile(r"(?<![A-Za-z])([A-Ga-g])(#|s|b)?(-?[0-8])(?![0-9])")
+
+
+# ---- audio ---------------------------------------------------------------
+
+def _ext80(b):
+    exp = ((b[0] & 0x7f) << 8) | b[1]
+    mant = int.from_bytes(b[2:10], "big")
+    return 0.0 if exp == 0 and mant == 0 else mant * 2.0 ** (exp - 16383 - 63)
+
+
+def read_aiff(path):
+    with open(path, "rb") as f:
+        d = f.read()
+    if d[:4] != b"FORM" or d[8:12] not in (b"AIFF", b"AIFC"):
+        raise ValueError("not an AIFF file")
+    p, ch, nfr, bits, fs, data, little = 12, 0, 0, 0, 0.0, None, False
+    while p + 8 <= len(d):
+        cid, ln = d[p:p + 4], struct.unpack(">I", d[p + 4:p + 8])[0]
+        body = d[p + 8:p + 8 + ln]
+        if cid == b"COMM":
+            ch, nfr, bits = struct.unpack(">hIh", body[:8])
+            fs = _ext80(body[8:18])
+            if d[8:12] == b"AIFC":
+                comp = body[18:22]
+                if comp == b"sowt":
+                    little = True
+                elif comp not in (b"NONE", b"twos"):
+                    raise ValueError(f"compressed AIFC ({comp!r}) is not supported")
+        elif cid == b"SSND":
+            off = struct.unpack(">I", body[:4])[0]
+            data = body[8 + off:]
+        p += 8 + ln + (ln & 1)
+    if data is None or not ch:
+        raise ValueError("AIFF without COMM/SSND")
+    w = bits // 8
+    raw = np.frombuffer(data[:nfr * ch * w], np.uint8).reshape(-1, w)
+    if not little:
+        raw = raw[:, ::-1]              # little-endian byte order per sample
+    pad = np.zeros((len(raw), 4), np.uint8)
+    pad[:, 4 - w:] = raw                # left-align into 32 bits (byte 3 = MSB)
+    x = pad.view("<i4").reshape(-1).astype(np.float64) / 2.0 ** 31
+    return int(round(fs)), x.reshape(-1, ch)
+
+
+def load_audio(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".aif", ".aiff", ".aifc"):
+        fs, x = read_aiff(path)
+    else:
+        fs, x = wavfile.read(path)
+        if np.issubdtype(x.dtype, np.integer):
+            x = x.astype(np.float64) / float(np.iinfo(x.dtype).max)
+        else:
+            x = x.astype(np.float64)
+    if x.ndim == 2:
+        x = x.mean(axis=1)
+    return fs, x
+
+
+# ---- helpers -------------------------------------------------------------
+
+def midi_hz(m, a4=440.0):
+    return a4 * 2.0 ** ((m - 69) / 12.0)
+
+
+def stiff(f1, B, n):
+    return n * f1 * np.sqrt((1.0 + B * n * n) / (1.0 + B))
+
+
+def parse_note(name):
+    best = None
+    for m in NOTE_RE.finditer(name):
+        letter, acc, octv = m.group(1).upper(), m.group(2) or "", int(m.group(3))
+        pc = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[letter]
+        pc += 1 if acc in ("#", "s") else -1 if acc == "b" else 0
+        midi = 12 * (octv + 1) + pc
+        if 21 <= midi <= 108:
+            best = midi
+    return best
+
+
+def parse_dyn(name):
+    low = name.lower()
+    m = re.search(r"(?<![a-z])v(\d{1,2})(?![0-9])", low)
+    if m and 1 <= int(m.group(1)) <= 16:
+        return int(round(127 * int(m.group(1)) / 16.0))
+    for tok in re.split(r"[^a-z]+", low):
+        if tok in DYN_VEL:
+            return DYN_VEL[tok]
+    return None
+
+
+def env_db(x, fs, hop_s=0.005):
+    hop = max(1, int(hop_s * fs))
+    n = len(x) // hop
+    return 10 * np.log10((x[:n * hop] ** 2).reshape(n, hop).mean(axis=1) + 1e-20), hop
+
+
+def find_onset(x, fs, approx=None):
+    e, hop = env_db(x, fs)
+    if approx is not None:
+        a = max(0, int((approx - 0.1) * fs / hop))
+        b = min(len(e), int((approx + 0.4) * fs / hop))
+    else:
+        a, b = 0, len(e)
+    seg = e[a:b]
+    if len(seg) < 3:
+        return approx or 0.0
+    first = np.argmax(seg > seg.max() - 30)
+    lo, hi = max(1, first - 6), min(len(seg) - 1, first + 6)
+    k = lo + int(np.argmax(np.diff(seg[lo - 1:hi + 1])))
+    return (a + k) * hop / fs
+
+
+def spectrum(x, fs, t0, length, pad=4):
+    i0 = int(t0 * fs)
+    seg = x[i0:i0 + int(length * fs)]
+    if len(seg) < 64:
+        return None, None
+    nfft = 1 << int(np.ceil(np.log2(len(seg) * pad)))
+    mag = np.abs(np.fft.rfft(seg * np.hanning(len(seg)), nfft))
+    return np.fft.rfftfreq(nfft, 1.0 / fs), 20 * np.log10(mag + 1e-20)
+
+
+def pick_peak(freqs, db, f_lo, f_hi):
+    lo, hi = np.searchsorted(freqs, [f_lo, f_hi])
+    if hi - lo < 3:
+        return None, None
+    k = lo + int(np.argmax(db[lo:hi]))
+    if k <= lo or k >= hi - 1:
+        return None, None
+    a, b, c = db[k - 1], db[k], db[k + 1]
+    den = a - 2 * b + c
+    p = 0.5 * (a - c) / den if den != 0 else 0.0
+    return freqs[k] + p * (freqs[1] - freqs[0]), b - 0.25 * (a - c) * p
+
+
+def fit_f1_B(ns, fr, w):
+    r = least_squares(lambda p: w * 1200 * np.log2(fr / stiff(p[0], p[1], ns)),
+                      x0=[fr[0] / ns[0], 1e-4], bounds=([0, 0], [np.inf, 0.05]))
+    return r.x[0], r.x[1]
+
+
+def heterodyne_env(x, fs, f, t0, t1, bw):
+    """Envelope (dB) of the component at f: complex demodulation and a
+    zero-phase 4th-order Butterworth low-pass at bw/2. A boxcar average would
+    let strong neighbouring partials leak in through its sidelobes."""
+    i0, i1 = max(0, int(t0 * fs)), int(t1 * fs)
+    seg = x[i0:i1]
+    if len(seg) < int(4 * fs / bw):
+        return None, None
+    t = np.arange(len(seg)) / fs
+    z = seg * np.exp(-2j * np.pi * f * t)
+    sos = butter(4, 0.5 * bw, fs=fs, output="sos")
+    e = np.abs(sosfiltfilt(sos, z.real) + 1j * sosfiltfilt(sos, z.imag)) * 2
+    hop = max(1, int(0.005 * fs))
+    idx = np.arange(0, len(seg), hop)
+    return t0 + idx / fs, 20 * np.log10(e[idx] + 1e-20)
+
+
+def two_stage(t, db, floor_db):
+    """Early and late decay rates (dB/s) of an envelope, with the break time."""
+    ok = db > floor_db + 10
+    if ok.sum() < 20:
+        return None
+    last = len(ok) - 1 - np.argmax(ok[::-1])
+    first_bad = np.argmax(~ok[:last + 1]) if (~ok[:last + 1]).any() else last + 1
+    n = min(last + 1, first_bad)
+    t, db = t[:n], db[:n]
+    if len(t) < 20 or t[-1] - t[0] < 0.2:
+        return None
+    p1 = np.polyfit(t, db, 1)
+    sse1 = ((np.polyval(p1, t) - db) ** 2).sum()
+    best = None
+    for j in range(int(0.08 * n), int(0.7 * n), max(1, n // 60)):
+        if j < 8 or n - j < 12:
+            continue
+        pa, pb = np.polyfit(t[:j], db[:j], 1), np.polyfit(t[j:], db[j:], 1)
+        sse = ((np.polyval(pa, t[:j]) - db[:j]) ** 2).sum() + ((np.polyval(pb, t[j:]) - db[j:]) ** 2).sum()
+        if best is None or sse < best[0]:
+            best = (sse, j, pa, pb)
+    late, early, tb, used = -p1[0], -p1[0], None, (t, db - np.polyval(p1, t))
+    if best and sse1 / max(best[0], 1e-9) > 2.0 and -best[2][0] > 1.3 * -best[3][0] and -best[3][0] > 0:
+        early, late, tb = -best[2][0], -best[3][0], t[best[1]]
+        j = best[1]
+        used = (t[j:], db[j:] - np.polyval(best[3], t[j:]))
+    return {"early": float(early), "late": float(late), "tb": tb, "span": float(t[-1] - t[0]),
+            "range": float(db[0] - db[-1]), "resid": used}
+
+
+def mean_rate(t, db, floor_db, t_from, range_db=30.0):
+    """Single decay rate (dB/s) after t_from over the first range_db of decay
+    (like T30), stopping earlier at the floor. Smooth in the model parameters
+    (no break-point search), which is what the reference / render ratio
+    needs; the range limit keeps leakage floors out of the fit."""
+    ok = t >= t_from
+    if ok.sum() < 20:
+        return None
+    tt, dd = t[ok], db[ok]
+    k = max(3, int(0.1 / (tt[1] - tt[0])))
+    sm = uniform_filter1d(dd, k, mode="nearest")
+    start = np.median(dd[:k])
+    below = (sm < start - range_db) | (sm < floor_db + 10)
+    stop = int(np.argmax(below)) if below.any() else len(dd)
+    if stop < 20 or tt[stop - 1] - tt[0] < 0.2 or start - sm[stop - 1] < 12:
+        return None  # less than 12 dB of usable decay
+    return float(-np.polyfit(tt[:stop], dd[:stop], 1)[0]), float(tt[stop - 1] - tt[0]), float(start - sm[stop - 1])
+
+
+def beat_freq(t, resid):
+    """Dominant slow modulation of a detrended dB envelope (Hz) or None."""
+    if len(t) < 40:
+        return None
+    dt = t[1] - t[0]
+    T = t[-1] - t[0]
+    r = (resid - resid.mean()) * np.hanning(len(resid))
+    nfft = 1 << int(np.ceil(np.log2(len(r) * 8)))
+    P = np.abs(np.fft.rfft(r, nfft)) ** 2
+    f = np.fft.rfftfreq(nfft, dt)
+    sel = (f >= 2.0 / T) & (f <= 12.0)
+    if sel.sum() < 4 or np.ptp(resid) < 1.5:
+        return None
+    k = np.argmax(np.where(sel, P, 0))
+    if P[k] < 6 * np.median(P[sel]):
+        return None
+    return float(f[k])
+
+
+# ---- per-note analysis ---------------------------------------------------
+
+def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, match=None):
+    """Measures one note. With `match` (the reference's result for the same
+    note), decay rates use the reference's partials and dB ranges, so that a
+    noise floor in the reference does not bias the comparison."""
+    t_on = find_onset(x, fs, start)
+    t_end = min(len(x) / fs, end if end else len(x) / fs)
+    t_stop = min(t_end, release) if release else t_end
+    fnom = midi_hz(midi, a4)
+    res = {"midi": midi, "onset": t_on, "release": release, "end": t_end}
+    if t_stop - t_on < 0.3:
+        res["error"] = "note shorter than 0.3 s"
+        return res
+    # partials and inharmonicity
+    L = float(np.clip(30.0 / fnom, 0.3, 1.0))
+    L = min(L, t_stop - t_on - 0.1)
+    freqs, db = spectrum(x, fs, t_on + 0.05, L)
+    floor = np.median(db[(freqs > 50) & (freqs < 0.45 * fs)])
+    found, Bg = [], 2e-4
+    fmax = min(9000.0, 0.45 * fs)
+    for n in range(1, 41):
+        fe = stiff(fnom if not found else f1g, Bg, n)
+        if fe > fmax:
+            break
+        hw = min(0.35 * fnom, fe * 0.025)
+        f, lv = pick_peak(freqs, db, fe - hw, fe + hw)
+        if f is not None and lv > floor + 15 and lv > db.max() - 70:
+            found.append((n, f, lv))
+        if len(found) >= 3:
+            ns_ = np.array([p[0] for p in found], float)
+            f1g, Bg = fit_f1_B(ns_, np.array([p[1] for p in found]), np.ones(len(found)))
+        elif found:
+            f1g = found[0][1] / found[0][0]
+        else:
+            f1g = fnom
+    if len(found) < 2 and not (len(found) == 1 and fnom > 1500):
+        res["error"] = "fewer than two partials"
+        return res
+    ns = np.array([p[0] for p in found], float)
+    fr = np.array([p[1] for p in found])
+    if len(found) >= 3:
+        f1, B = fit_f1_B(ns, fr, np.ones(len(found)))
+    else:
+        f1, B = fr[0] / ns[0], float("nan")
+    res.update(f1=float(f1), cents=float(1200 * np.log2(f1 / fnom)), B=float(B), npartials=len(found))
+
+    # per-partial envelopes
+    bw = float(np.clip(0.3 * f1, 4.0, 40.0))
+    parts = []
+    # envelopes of the first 8 partials and of up to 8 partials in 1.5..6 kHz
+    low = [p for p in found if p[0] <= 8]
+    high = [p for p in found if p[0] > 8 and 1500 <= p[1] <= 6000]
+    if len(high) > 8:
+        high = [high[i] for i in np.linspace(0, len(high) - 1, 8).round().astype(int)]
+    loudest = max(p[2] for p in found)
+    ref_parts = {p["n"]: p for p in match.get("partials", [])} if match else None
+    for n, f, lv in low + high:
+        if ref_parts is not None:
+            if n not in ref_parts:
+                continue
+        elif lv < loudest - 55:
+            continue  # too weak to give a decay
+        fn = stiff(f1, B if B == B else 0.0, n)
+        # noise floor in this band: before the onset if the file has room for
+        # it, otherwise from the quietest part of the held note
+        t_pre = t_on - 0.03
+        tt, e = heterodyne_env(x, fs, fn, max(0.0, t_pre - 0.6), t_stop - 0.02, bw)
+        if tt is None:
+            continue
+        pre = tt < t_pre
+        if pre.sum() >= int(0.1 / 0.005):
+            nf = float(np.median(e[pre]))
+        else:
+            nf = float(np.percentile(e, 2)) if t_stop == t_end else e.max() - 90
+        held = tt >= t_on + 0.02
+        tt, e = tt[held], e[held]
+        if len(tt) < 20:
+            continue
+        floor = max(nf, e.max() - 90)
+        fit = two_stage(tt, e, floor)
+        p = {"n": int(n), "f": float(fn), "a0": float(np.mean(e[:4]))}
+        # a rate needs the partial well above its noise floor
+        if ref_parts is not None:
+            rp = ref_parts[n]
+            mr = mean_rate(tt, e, -400.0, t_on + 0.3, range_db=rp["rdb"]) if "rdb" in rp else None
+        else:
+            mr = mean_rate(tt, e, floor, t_on + 0.3, range_db=60.0) if np.mean(e[:4]) - floor > 25 else None
+        if mr and mr[0] > 0:
+            p["rate"], p["rspan"], p["rdb"] = mr
+        if fit:
+            p.update(early=fit["early"], late=fit["late"], tb=fit["tb"], span=fit["span"])
+            if fit["span"] > 0.8:
+                fb = beat_freq(*fit["resid"])
+                if fb is not None:
+                    p["beat"] = fb
+        parts.append(p)
+    res["partials"] = parts
+
+    # losses: decay at the fundamental (lowest usable partial) and in the
+    # 1.5..6 kHz band, both as T60 of the mean rate over the held part
+    rated = [p for p in parts if "rate" in p]
+    if rated:
+        p0 = min(rated, key=lambda p: p["n"])
+        if p0["n"] <= 3 and p0["f"] < 1500:
+            res["t60Fund"] = float(60.0 / p0["rate"])
+        # high band: rate = a + b f^2 over the rated partials up to 6 kHz,
+        # evaluated at a fixed 3 kHz so that reference and render compare the
+        # same frequency whatever partials qualify
+        hp = [p for p in rated if p["f"] <= 6000]
+        if any(p["n"] >= 2 and 1500 <= p["f"] for p in hp) and len(hp) >= 2:
+            f2 = np.array([p["f"] ** 2 for p in hp])
+            rt = np.array([p["rate"] for p in hp])
+            b, a = np.polyfit(f2, rt, 1)
+            r3 = a + b * 9e6
+            if r3 > 0:
+                res["t60High"] = float(60.0 / r3)
+    # pure detuning beats at the same interval (cents) on every partial; keep
+    # it only when at least two partials agree within 30 %
+    bc = np.array([1200 * np.log2(1 + p["beat"] / p["f"]) for p in parts if "beat" in p])
+    if len(bc) >= 2:
+        med = np.median(bc)
+        if (np.abs(bc - med) < 0.3 * med).sum() >= 2:
+            res["beatCents"] = float(med)
+    # strike point: |sin(pi n beta)| notches in the initial levels
+    # (initial spectrum levels of all detected partials: the notched ones are
+    # weak by definition)
+    if len(found) >= 10:
+        n = np.array([p[0] for p in found], float)
+        a = np.array([p[2] for p in found])
+        X0 = np.stack([np.ones_like(n), np.log(n), np.log(n) ** 2], axis=1)
+        r0 = a - X0 @ np.linalg.lstsq(X0, a, rcond=None)[0]
+        best = None
+        for beta in np.arange(0.07, 0.2001, 0.0005):  # below 0.07: half-ratio aliases
+            comb = 20 * np.log10(np.abs(np.sin(np.pi * n * beta)) + 0.03)
+            X = np.column_stack([X0, comb])
+            coef = np.linalg.lstsq(X, a, rcond=None)[0]
+            if coef[3] <= 0:
+                continue
+            r = a - X @ coef
+            gain = 1 - (r ** 2).sum() / max((r0 ** 2).sum(), 1e-9)
+            if best is None or gain > best[0]:
+                best = (gain, beta)
+        if best and best[0] > 0.25:
+            res["strikeRatio"] = float(best[1])
+            res["strikeFit"] = float(best[0])
+    # duplex: strongest non-partial peak in [2.5, 4.6] f1
+    if midi >= 51 and t_stop - t_on > 0.5:
+        fq, dq = spectrum(x, fs, t_on + 0.02, min(0.5, t_stop - t_on - 0.05))
+        sel = (fq > 2.5 * f1) & (fq < min(4.6 * f1, 0.45 * fs))
+        if sel.any():
+            mask = sel.copy()
+            for k in range(1, 8):
+                fk = stiff(f1, B if B == B else 0.0, k)
+                mask &= np.abs(fq - fk) > 0.03 * fk
+            if mask.any():
+                k = np.argmax(np.where(mask, dq, -400))
+                if dq[k] > np.median(dq[sel]) + 15 and dq[k] > dq.max() - 50:
+                    res["duplexRatio"] = float(fq[k] / f1)
+    # damper: broadband decay right after the release
+    if release and t_end - release > 0.3:
+        e, hop = env_db(x[int((release + 0.03) * fs):int(min(t_end, release + 0.4) * fs)], fs)
+        pre, _ = env_db(x[max(0, int((t_on - 0.5) * fs)):int(max(0.0, t_on - 0.03) * fs)], fs)
+        e = uniform_filter1d(e, 4, mode="nearest")
+        floor = float(np.median(pre)) + 10 if len(pre) >= 20 else e.min() + 6
+        tt = np.arange(len(e)) * hop / fs
+        keep = np.cumprod(e > floor).astype(bool)  # until it first reaches the floor
+        if keep.sum() > 15 and e[keep][0] - e[keep][-1] > 10:
+            slope = -np.polyfit(tt[keep], e[keep], 1)[0]
+            if slope > 0:
+                res["damperT60"] = float(60.0 / slope)
+    return res
+
+
+def load_manifest(path):
+    base = os.path.dirname(os.path.abspath(path))
+    rows = []
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            fn = r["file"].strip()
+            if not os.path.isabs(fn):
+                fn = os.path.join(base, fn)
+            vel = r.get("vel") or ""
+            if not vel.strip():
+                vel = DYN_VEL.get((r.get("dyn") or "mf").strip().lower(), 75)
+            num = lambda k: float(r[k]) if r.get(k) not in (None, "") else None
+            rows.append({"file": fn, "midi": int(r["midi"]), "vel": int(float(vel)),
+                         "start": num("start"), "release": num("release"), "end": num("end")})
+    return rows
+
+
+def analyze_rows(rows, verbose=True, matches=None):
+    cache, out = {}, []
+    for i, r in enumerate(rows):
+        if r["file"] not in cache:
+            cache = {r["file"]: load_audio(r["file"])}
+        fs, x = cache[r["file"]]
+        m = analyze_note(x, fs, r["midi"], r["start"], r["release"], r["end"],
+                         match=matches[i] if matches else None)
+        m["vel"] = r["vel"]
+        m.pop("partials_detail", None)
+        out.append(m)
+        if verbose:
+            print_row(i, m)
+    return out
+
+
+def print_header():
+    print(f"{'#':>3} {'midi':>4} {'vel':>3} {'cents':>7} {'B':>9} {'T60 f0':>7} {'T60 3k':>7} "
+          f"{'beat c':>6} {'strike':>6} {'damper':>6} {'duplex':>6}")
+
+
+def print_row(i, m):
+    g = lambda k, f: (f % m[k]) if k in m and m[k] == m[k] else "-"
+    if "error" in m:
+        print(f"{i:3d} {m['midi']:4d} {m.get('vel', 0):3d}  {m['error']}")
+        return
+    print(f"{i:3d} {m['midi']:4d} {m.get('vel', 0):3d} {g('cents', '%+7.2f'):>7} {g('B', '%9.2e'):>9} "
+          f"{g('t60Fund', '%7.2f'):>7} {g('t60High', '%7.2f'):>7} {g('beatCents', '%6.2f'):>6} "
+          f"{g('strikeRatio', '%6.3f'):>6} {g('damperT60', '%6.3f'):>6} {g('duplexRatio', '%6.2f'):>6}")
+
+
+# ---- rendering the same notes --------------------------------------------
+
+def find_renderer(explicit):
+    if explicit:
+        return explicit
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.normpath(os.path.join(here, "..", ".."))
+    for b in ("build/release", "build/plugin", "build/debug"):
+        p = os.path.join(root, b, "tools/render/aether-render")
+        if os.path.exists(p):
+            return p
+    return shutil.which("aether-render") or sys.exit("aether-render not found; build it or pass --renderer")
+
+
+def render_rows(renderer, rows, ref, outdir, instrument=None, params=None):
+    """Renders each manifest note as AETHERHAMMER would play it; returns sim rows."""
+    lines, sim = [], []
+    for i, (r, m) in enumerate(zip(rows, ref)):
+        on = 0.1
+        hold = (m["release"] - m["onset"]) if m.get("release") else (m["end"] - m["onset"])
+        length = on + ((m["end"] - m["onset"]) if m.get("end") else hold) + 0.05
+        wav = os.path.join(outdir, f"n{i:04d}.wav")
+        lines.append(f"= {wav} {length:.4f}")
+        lines.append(f"{on:.4f} on {r['midi']} {r['vel']}")
+        if m.get("release"):
+            lines.append(f"{on + hold:.4f} off {r['midi']} 64")
+        sim.append({"file": wav, "midi": r["midi"], "vel": r["vel"], "start": on,
+                    "release": on + hold if m.get("release") else None, "end": length})
+    batch = os.path.join(outdir, "batch.txt")
+    with open(batch, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    cmd = [renderer, "--batch", batch, "--param", "room_on=0"]
+    for k, v in (params or {}).items():
+        cmd += ["--param", f"{k}={v}"]
+    if instrument:
+        cmd += ["--instrument", instrument]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"aether-render failed: {r.stderr.strip()}")
+    return sim
+
+
+# ---- curves and smoothing ------------------------------------------------
+
+def curve_at(curve, k):
+    """Evaluate an override curve the way core/src/InstrumentFile.cpp does."""
+    if isinstance(curve, (int, float)):
+        return float(curve)
+    op, pts = next(iter(curve.items()))
+    keys = [p[0] for p in pts]
+    vals = [p[1] for p in pts]
+    if k <= keys[0]:
+        return vals[0]
+    if k >= keys[-1]:
+        return vals[-1]
+    j = int(np.searchsorted(keys, k))
+    t = (k - keys[j - 1]) / (keys[j] - keys[j - 1])
+    log = op == "scale" or (op == "set" and min(vals) > 0)
+    if log:
+        return float(np.exp(np.log(vals[j - 1]) + t * (np.log(vals[j]) - np.log(vals[j - 1]))))
+    return vals[j - 1] + t * (vals[j] - vals[j - 1])
+
+
+def smooth(keys, vals, half, step=3):
+    """Robust local average over keys; returns anchors [[key, value], ...]."""
+    keys, vals = np.asarray(keys, float), np.asarray(vals, float)
+    if len(vals) == 0:
+        return []
+    med = np.median(vals)
+    mad = np.median(np.abs(vals - med)) + 1e-9
+    ok = np.abs(vals - med) < 6 * 1.4826 * mad if len(vals) >= 5 else np.ones(len(vals), bool)
+    keys, vals = keys[ok], vals[ok]
+    if half <= 0:
+        out = {}
+        for k, v in zip(keys, vals):
+            out.setdefault(int(k), []).append(v)
+        return [[k, float(np.median(v))] for k, v in sorted(out.items())]
+    grid = list(range(int(keys.min()), int(keys.max()) + 1, step))
+    if grid[-1] != int(keys.max()):
+        grid.append(int(keys.max()))
+    anchors = []
+    for g in grid:
+        d = np.abs(keys - g) / half
+        w = np.where(d < 1, (1 - d ** 3) ** 3, 0.0)
+        if w.sum() > 0.5:
+            anchors.append([g, float((w * vals).sum() / w.sum())])
+    return anchors
+
+
+# field -> (measurement key, combine, smoothing half-width in keys)
+FIELDS = {
+    "B": ("B", "ratio", 6),
+    "t60Fund": ("t60Fund", "ratio", 6),
+    "t60At4k": ("t60High", "ratio", 9),
+    "damperT60": ("damperT60", "ratio", 9),
+    "strikeRatio": ("strikeRatio", "ratio", 9),
+    "tuneCents": ("cents", "diff", 0),
+}
+
+
+def corrections(ref, sim, state, fields=FIELDS):
+    """Per-field anchors of the next correction, and a report.
+
+    The measured quantity rarely moves 1:1 with the description value (the
+    late decay depends on string losses and on the bridge, for example).
+    After the first step, the sensitivity d log(measured) / d log(value) of
+    each field is estimated from the previous step (median over keys, held
+    within [0.2, 2]) and the correction is divided by it: a secant step.
+    `state` carries the previous measurements and corrections between calls.
+    """
+    out, report = {}, {}
+    d = [r["cents"] - s["cents"] for r, s in zip(ref, sim)
+         if "cents" in r and "cents" in s and 36 <= r["midi"] - 21 <= 60]
+    a4_offset = float(np.median(d)) if d else 0.0
+    report["a4Offset"] = a4_offset
+    for field, (mk, mode, half) in fields.items():
+        meas, target = {}, {}
+        for r, sm in zip(ref, sim):
+            a, b = r.get(mk), sm.get(mk)
+            if a is None or b is None or not (a == a and b == b):
+                continue
+            if field == "damperT60" and r["midi"] - 21 >= 70:
+                continue  # damperless treble in the render
+            if mode == "ratio":
+                if a <= 0 or b <= 0:
+                    continue
+                a, b = np.log(a), np.log(b)
+            else:
+                a = a - a4_offset
+            k = r["midi"] - 21
+            meas.setdefault(k, []).append(b)
+            target.setdefault(k, []).append(a)
+        if not meas:
+            continue
+        keys = sorted(meas)
+        m = {k: float(np.median(meas[k])) for k in keys}
+        t = {k: float(np.median(target[k])) for k in keys}
+        sens = 1.0
+        prev = state.get(field)
+        if prev and mode == "ratio":
+            ss = [(m[k] - prev["m"][k]) / prev["c"][k] for k in keys
+                  if k in prev["m"] and abs(prev["c"].get(k, 0.0)) > 0.02]
+            if len(ss) >= 3:
+                sens = float(np.clip(np.median(ss), 0.2, 2.0))
+        raw = [float(np.clip((t[k] - m[k]) / sens, -0.5, 0.5)) if mode == "ratio" else t[k] - m[k] for k in keys]
+        anchors = smooth(keys, raw, half)
+        applied = {k: curve_at({"add": anchors}, k) if anchors else 0.0 for k in keys}
+        state[field] = {"m": m, "c": applied}
+        if mode == "ratio":
+            anchors = [[k, float(np.exp(v))] for k, v in anchors]
+        out[field] = (mode, anchors)
+        resid = np.median([t[k] - m[k] for k in keys])
+        report[field] = {"keys": len(keys), "median": float(np.exp(resid)) if mode == "ratio" else float(resid),
+                         "sensitivity": sens}
+    return out, report
+
+
+def apply_corrections(doc, corr):
+    """Fold corrections into an override document (scale curves multiply, add curves add)."""
+    doc = json.loads(json.dumps(doc or {}))
+    keys = doc.setdefault("keys", {})
+    for field, (mode, anchors) in corr.items():
+        if not anchors:
+            continue
+        old = keys.get(field)
+        new_pts = sorted(set([a[0] for a in anchors] + ([p[0] for p in next(iter(old.values()))]
+                                                         if isinstance(old, dict) else [])))
+        corr_curve = {"scale" if mode == "ratio" else "add": anchors}
+        if mode == "ratio":
+            if old is None:
+                keys[field] = {"scale": [[k, curve_at(corr_curve, k)] for k in new_pts]}
+            else:
+                op = "set" if isinstance(old, (int, float)) else next(iter(old))
+                keys[field] = {op: [[k, curve_at(old, k) * curve_at(corr_curve, k)] for k in new_pts]}
+        else:
+            if old is None:
+                keys[field] = {"add": [[k, curve_at(corr_curve, k)] for k in new_pts]}
+            else:
+                op = "set" if isinstance(old, (int, float)) else next(iter(old))
+                keys[field] = {op: [[k, curve_at(old, k) + curve_at(corr_curve, k)] for k in new_pts]}
+        for p in keys[field][next(iter(keys[field]))]:
+            p[1] = float(f"{p[1]:.6g}")
+    return doc
+
+
+# ---- subcommands ---------------------------------------------------------
+
+def cmd_scan(args):
+    files = []
+    for root, _, names in os.walk(args.dir):
+        for n in sorted(names):
+            if os.path.splitext(n)[1].lower() in (".wav", ".aif", ".aiff", ".aifc"):
+                files.append(os.path.join(root, n))
+    rows = []
+    for fpath in files:
+        name = os.path.basename(fpath)
+        midi, vel = parse_note(name), parse_dyn(name)
+        if "rel" in name.lower() and args.skip_release:
+            continue
+        fs, x = load_audio(fpath)
+        e, hop = env_db(x, fs, 0.01)
+        thr = e.max() - args.gap_db
+        # segments: runs above the threshold separated by >= 0.3 s below it
+        active = e > thr
+        segs, i = [], 0
+        while i < len(active):
+            if active[i]:
+                j = i
+                quiet = 0
+                while j < len(active) and quiet < int(0.3 / 0.01):
+                    quiet = quiet + 1 if not active[j] else 0
+                    j += 1
+                segs.append((i * hop / fs, (j - quiet) * hop / fs))
+                i = j
+            else:
+                i += 1
+        segs = [s for s in segs if s[1] - s[0] > 0.3]
+        for k, (a, b) in enumerate(segs):
+            m = midi
+            if len(segs) > 1 or m is None:
+                m = estimate_pitch(x, fs, a, b) or m
+            if m is None:
+                print(f"  {name}: no pitch, skipped")
+                continue
+            end = segs[k + 1][0] - 0.05 if k + 1 < len(segs) else len(x) / fs
+            rows.append({"file": os.path.relpath(fpath, os.path.dirname(os.path.abspath(args.out))),
+                         "midi": m, "vel": vel or "", "dyn": "" if vel else "mf",
+                         "start": f"{max(0.0, a - 0.05):.3f}", "release": "", "end": f"{end:.3f}"})
+    with open(args.out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["file", "midi", "vel", "dyn", "start", "release", "end"])
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{len(rows)} notes from {len(files)} files -> {args.out}; check midi, vel and release by hand")
+
+
+def estimate_pitch(x, fs, a, b):
+    freqs, db = spectrum(x, fs, a + 0.05, min(0.6, b - a - 0.05))
+    if freqs is None:
+        return None
+    db = db - np.median(db)
+    best = None
+    for m in range(21, 109):
+        f0 = midi_hz(m)
+        s = 0.0
+        for n in range(1, 9):
+            fn = stiff(f0, 3e-4, n)
+            if fn > 0.45 * fs:
+                break
+            _, lv = pick_peak(freqs, db, fn * 0.98, fn * 1.02)
+            s += max(lv or 0.0, 0.0) / n ** 0.5
+        if best is None or s > best[0]:
+            best = (s, m)
+    return best[1] if best else None
+
+
+def cmd_analyze(args):
+    rows = load_manifest(args.manifest)
+    print_header()
+    res = analyze_rows(rows)
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump(res, f, indent=1, default=float)
+
+
+def fit(rows, ref, renderer, base_doc, iterations, params, workdir, verbose=True):
+    doc = json.loads(json.dumps(base_doc or {}))
+    history, state = [], {}
+    for it in range(iterations):
+        inst = os.path.join(workdir, f"instrument_{it}.json")
+        with open(inst, "w") as f:
+            json.dump(doc, f, indent=1)
+        simdir = os.path.join(workdir, f"sim_{it}")
+        os.makedirs(simdir, exist_ok=True)
+        sim_rows = render_rows(renderer, rows, ref, simdir, inst, params)
+        sim = analyze_rows(sim_rows, verbose=False, matches=ref)
+        corr, rep = corrections(ref, sim, state)
+        if verbose:
+            print(f"\niteration {it + 1}: reference / render before this step")
+            for k, v in rep.items():
+                if k == "a4Offset":
+                    print(f"  global pitch offset {v:+.2f} cents (A4 = {440 * 2 ** (v / 1200):.2f} Hz)")
+                else:
+                    unit = " cents" if FIELDS[k][1] == "diff" else "x"
+                    print(f"  {k:12s} {v['keys']:3d} keys, median {v['median']:.3f}{unit}, "
+                          f"sensitivity {v['sensitivity']:.2f}")
+        missing = [f for f in FIELDS if f not in rep]
+        if verbose and missing:
+            print(f"  not measured (kept as they are): {', '.join(missing)}")
+        history.append(rep)
+        doc = apply_corrections(doc, corr)
+    return doc, history
+
+
+def cmd_fit(args):
+    rows = load_manifest(args.manifest)
+    print("reference:")
+    print_header()
+    ref = analyze_rows(rows)
+    base = {}
+    if args.instrument:
+        with open(args.instrument) as f:
+            base = json.load(f)
+    work = os.path.abspath(args.workdir or tempfile.mkdtemp(prefix="aether-measure-"))
+    try:
+        doc, hist = fit(rows, ref, find_renderer(args.renderer), base, args.iterations, {}, work)
+        doc.setdefault("name", "Fitted to " + os.path.basename(args.manifest))
+        doc["source"] = f"measure.py fit, {len(rows)} notes, {args.iterations} iterations"
+        a4 = 440 * 2 ** (hist[0].get("a4Offset", 0.0) / 1200)
+        with open(args.out, "w") as f:
+            json.dump(doc, f, indent=1)
+        print(f"\nwrote {args.out}; reference A4 = {a4:.2f} Hz (set the tuning_a4 parameter)")
+    finally:
+        if not args.workdir:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def cmd_selftest(args):
+    renderer = find_renderer(args.renderer)
+    work = os.path.abspath(args.workdir or tempfile.mkdtemp(prefix="aether-measure-selftest-"))
+    os.makedirs(work, exist_ok=True)
+    truth = {"keys": {
+        "B": {"scale": [[0, 1.3], [87, 0.8]]},
+        "t60Fund": {"scale": [[0, 0.7], [87, 1.4]]},
+        "t60At4k": {"scale": [[0, 1.5], [87, 1.0]]},
+        "damperT60": {"scale": [[0, 1.6], [87, 1.6]]},
+        "strikeRatio": {"scale": [[0, 0.85], [87, 0.85]]},
+        "tuneCents": {"add": [[0, -6], [40, 2], [87, 8]]},
+    }}
+    tpath = os.path.join(work, "truth.json")
+    with open(tpath, "w") as f:
+        json.dump(truth, f, indent=1)
+    # reference "recordings": AETHERHAMMER with the true instrument
+    keys = list(range(2, 88, args.step))
+    refdir = os.path.join(work, "ref")
+    os.makedirs(refdir, exist_ok=True)
+    rows, fake = [], []
+    # per key: a long note left to ring (decays) and a short one released
+    # after 1 s (damper), as a calibration session would record them
+    for k in keys:
+        ring = float(np.interp(k, [0, 40, 87], [9.0, 5.0, 2.5]))
+        rows.append({"file": None, "midi": k + 21, "vel": 80, "start": 0.1, "release": None, "end": ring + 0.1})
+        fake.append({"onset": 0.1, "release": None, "end": ring + 0.1})
+        rows.append({"file": None, "midi": k + 21, "vel": 80, "start": 0.1, "release": 1.1, "end": 1.8})
+        fake.append({"onset": 0.1, "release": 1.1, "end": 1.8})
+    ref_rows = render_rows(renderer, rows, fake, refdir, tpath)
+    for r, rr in zip(rows, ref_rows):
+        r["file"] = rr["file"]
+    if args.noise_db is not None:
+        # make the reference look like a recording: 0.4 s pre-roll, 44.1 kHz,
+        # 16 bit, white noise at noise_db below the loudest note's peak
+        from scipy.signal import resample_poly
+        rng = np.random.default_rng(11)
+        peak = max(np.abs(load_audio(r["file"])[1]).max() for r in rows)
+        for r in rows:
+            fs0, x = load_audio(r["file"])
+            y = resample_poly(np.concatenate([np.zeros(int(0.4 * fs0)), x]), 147, 160) / peak * 0.7
+            y += 0.7 * 10 ** (args.noise_db / 20) * rng.standard_normal(len(y))
+            r["file"] = r["file"][:-4] + "_rec.wav"
+            wavfile.write(r["file"], 44100, (np.clip(y, -1, 1) * 32767).astype(np.int16))
+            r["start"], r["end"] = None, r["end"] + 0.4
+            if r["release"] is not None:
+                r["release"] += 0.4
+    with open(os.path.join(work, "manifest.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["file", "midi", "vel", "start", "release", "end"])
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: ("" if r[k] is None else r[k]) for k in w.fieldnames})
+    print("reference (rendered with the true instrument):")
+    print_header()
+    ref = analyze_rows(rows)
+    doc, hist = fit(rows, ref, renderer, {}, args.iterations, {}, work)
+    a4_offset = hist[0].get("a4Offset", 0.0)  # fit moves the common pitch offset to tuning_a4
+    with open(os.path.join(work, "fitted.json"), "w") as f:
+        json.dump(doc, f, indent=1)
+
+    # compare effective per-key values of truth and fit
+    def dump(inst):
+        p = os.path.join(work, "dump.json")
+        subprocess.run([renderer, "--instrument", inst, "--dump-json", p], check=True, capture_output=True)
+        with open(p) as f:
+            return json.load(f)["keys"]
+    dt, df = dump(tpath), dump(os.path.join(work, "fitted.json"))
+    lo, hi = min(keys), max(keys)
+    checks = {"B": ("nominalB", "rel", 0.05), "t60Fund": ("t60Fund", "rel", 0.15),
+              "t60At4k": ("t60At4k", "rel", 0.25), "damperT60": ("damperT60", "rel", 0.15),
+              "strikeRatio": ("strikeRatio", "rel", 0.12), "tuneCents": ("tuneCents", "abs", 1.0)}
+    print(f"\nrecovery over keys {lo}..{hi} (fitted vs. true; worst keys in brackets):")
+    ok = True
+    for name, (fld, kind, tol) in checks.items():
+        errs = []
+        for k in range(lo, hi + 1):
+            a, b = df[k][fld], dt[k][fld]
+            if name == "tuneCents":
+                a += a4_offset
+            errs.append(abs(a / b - 1) if kind == "rel" else abs(a - b))
+        errs = np.array(errs)
+        med, p90 = float(np.median(errs)), float(np.percentile(errs, 90))
+        good = med < tol
+        ok &= good
+        unit = "%" if kind == "rel" else " c"
+        scale = 100 if kind == "rel" else 1
+        worst = np.argsort(errs)[-3:][::-1] + lo
+        print(f"  {name:12s} median {scale * med:6.2f}{unit}  p90 {scale * p90:6.2f}{unit}  "
+              f"(limit {scale * tol:.0f}{unit}) {'ok' if good else 'FAIL'}  [{', '.join(str(k) for k in worst)}]")
+    print("selftest " + ("passed" if ok else "FAILED") + f" (files in {work})")
+    return 0 if ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--renderer", help="path to aether-render")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("scan", help="build a manifest from a directory of samples")
+    p.add_argument("dir")
+    p.add_argument("--out", required=True)
+    p.add_argument("--gap-db", type=float, default=45.0, help="silence threshold below the file peak")
+    p.add_argument("--skip-release", action="store_true", default=True, help="skip files named *rel* (default)")
+    p.set_defaults(fn=cmd_scan)
+    p = sub.add_parser("analyze", help="measure the notes of a manifest")
+    p.add_argument("manifest")
+    p.add_argument("--out", help="measurements as JSON")
+    p.set_defaults(fn=cmd_analyze)
+    p = sub.add_parser("fit", help="fit an instrument override to the notes of a manifest")
+    p.add_argument("manifest")
+    p.add_argument("--out", required=True, help="instrument override JSON to write")
+    p.add_argument("--instrument", help="start from this override instead of the built-in grand")
+    p.add_argument("--iterations", type=int, default=3)
+    p.add_argument("--workdir", help="keep renders and intermediate files here")
+    p.set_defaults(fn=cmd_fit)
+    p = sub.add_parser("selftest", help="fit back a known instrument from AETHERHAMMER renders")
+    p.add_argument("--workdir")
+    p.add_argument("--step", type=int, default=3, help="key spacing of the reference notes")
+    p.add_argument("--noise-db", type=float, help="degrade the reference: 44.1 kHz/16 bit, noise this far below peak")
+    p.add_argument("--iterations", type=int, default=3)
+    p.set_defaults(fn=cmd_selftest)
+    args = ap.parse_args()
+    sys.exit(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    main()
