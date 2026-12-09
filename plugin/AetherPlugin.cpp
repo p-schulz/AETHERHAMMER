@@ -9,6 +9,7 @@
 //   $XDG_CONFIG_HOME/aetherhammer/device.conf  (or ~/.config/aetherhammer/device.conf)
 // so a project saved on a laptop does not overload the uConsole.
 #include "DistrhoPlugin.hpp"
+#include "aether/InstrumentFile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +37,7 @@ struct DeviceConfig {
     int maxQuality = 2;   // 0 eco, 1 standard, 2 high
     int subBlock = 8;
     int modalFromKey = 64;
+    std::string instrument; // optional instrument override file (JSON)
 };
 
 std::string trim(const std::string& s) {
@@ -70,6 +72,10 @@ DeviceConfig loadDeviceConfig() {
             cfg.subBlock = std::clamp(std::atoi(v.c_str()), 1, aether::kMaxSubBlock);
         } else if (k == "modal_from_key") {
             cfg.modalFromKey = std::clamp(std::atoi(v.c_str()), 0, aether::kNumKeys);
+        } else if (k == "instrument") {
+            cfg.instrument = v;
+            if (!v.empty() && v[0] == '~')
+                if (const char* h = std::getenv("HOME")) cfg.instrument = std::string(h) + v.substr(1);
         }
     }
     std::fclose(f);
@@ -106,6 +112,12 @@ public:
         : Plugin(kNumParams, kNumPrograms, 1),
           device_(loadDeviceConfig()) {
         for (int i = 0; i < kNumParams; ++i) requested_[i].store(aether::paramInfo(i).def);
+        if (!device_.instrument.empty()) {
+            aether::InstrumentDesc d = aether::makeConcertGrand();
+            std::string err;
+            if (aether::loadInstrumentFile(device_.instrument, d, &err)) engine_.setInstrument(d);
+            else std::fprintf(stderr, "AETHERHAMMER: instrument file ignored: %s\n", err.c_str());
+        }
         applyAllToEngine();
         control_ = std::thread([this] { controlLoop(); });
     }

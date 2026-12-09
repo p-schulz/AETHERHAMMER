@@ -14,6 +14,7 @@
 #include "MidiFile.h"
 #include "Score.h"
 #include "aether/Engine.h"
+#include "aether/InstrumentFile.h"
 #include "aether/Rng.h"
 
 using namespace aether;
@@ -618,6 +619,75 @@ static void testMidiFile() {
     CHECK(!parseMidi({'R', 'I', 'F', 'F'}, bad), "garbage accepted");
 }
 
+// Instrument override files: curves, derived inharmonicity, tuning offset,
+// board/case fields, and rejection of malformed documents.
+static void testInstrumentFile() {
+    std::printf("[instrument] override file\n");
+    const InstrumentDesc base = makeConcertGrand();
+    InstrumentDesc d = base;
+    std::string err;
+    const char* doc = R"({
+        "schema": 1, "name": "test",
+        "keys": {
+            "t60Fund": {"scale": [[0, 0.5], [87, 2.0]]},
+            "hammer.mass": {"set": [[39, 0.009]]},
+            "tuneCents": {"add": [[0, -10], [87, 10]]},
+            "B": {"scale": [[0, 1.5], [87, 1.5]]},
+            "damperT60": 0.2
+        },
+        "board": {"lossFactor": 0.02},
+        "case": {"caseModeHz": [100, 160, 250, 370, 560, 870]}
+    })";
+    CHECK(applyInstrumentOverride(d, doc, &err), "override rejected: %s", err.c_str());
+    CHECK(d.name == "test", "name");
+    CHECK(std::fabs(d.keys[0].t60Fund - 0.5 * base.keys[0].t60Fund) < 1e-9, "scale at key 0");
+    // scale curves interpolate in log space
+    CHECK(std::fabs(d.keys[43].t60Fund / base.keys[43].t60Fund - std::pow(0.5, 1 - 43.0 / 87) * std::pow(2.0, 43.0 / 87)) < 1e-9,
+          "scale interpolation");
+    CHECK(d.keys[0].hammer.mass == 0.009 && d.keys[87].hammer.mass == 0.009, "single anchor holds everywhere");
+    CHECK(std::fabs(d.keys[87].tuneCents - 10) < 1e-12 && std::fabs(d.keys[0].tuneCents + 10) < 1e-12, "add");
+    double worstB = 0;
+    for (int k = 0; k < kNumKeys; ++k)
+        worstB = std::max(worstB, std::fabs(nominalB(d.keys[k]) / nominalB(base.keys[k]) - 1.5));
+    CHECK(worstB < 1e-6, "B target missed by %.2e", worstB);
+    CHECK(d.keys[60].damperT60 == 0.2 && d.board.lossFactor == 0.02 && d.caseSpec.caseModeHz[0] == 100, "plain values");
+    // the tuning offset reaches the designed string frequencies
+    {
+        Engine a, b;
+        b.setInstrument(d);
+        a.prepare(kFs, 128);
+        b.prepare(kFs, 128);
+        auto mean = [](const KeyCoeffs& kc) { double f = 0; for (int i = 0; i < kc.numStrings; ++i) f += kc.f0[i]; return f / kc.numStrings; };
+        // B changes the stretch too; compare the offset against the B-only file
+        InstrumentDesc onlyB = base;
+        CHECK(applyInstrumentOverride(onlyB, R"({"keys": {"B": {"scale": [[0, 1.5]]}}})", &err), "%s", err.c_str());
+        Engine c;
+        c.setInstrument(onlyB);
+        c.prepare(kFs, 128);
+        const double cents = 1200 * std::log2(mean(b.activeCoefficients().keys[87]) / mean(c.activeCoefficients().keys[87]));
+        std::printf("  key 87 tuning offset %+.3f cents (10)\n", cents);
+        CHECK(std::fabs(cents - 10) < 0.01, "tuneCents %+.3f", cents);
+        CHECK(std::fabs(b.activeCoefficients().keys[40].B / a.activeCoefficients().keys[40].B - 1.5) < 0.02, "designed B");
+    }
+    const char* bad[] = {
+        R"({"keys": {"t60fund": 3}})",                       // typo
+        R"({"keys": {"t60Fund": {"scale": [[10, 1], [5, 2]]}}})", // keys not increasing
+        R"({"keys": {"t60Fund": {"scale": [[0, -1]]}}})",       // negative scale
+        R"({"keys": {"t60Fund": {"add": [[0, -100]]}}})",       // non-positive result
+        R"({"board": {"firstModeHz": "x"}})",
+        R"({"case": {"caseModeHz": [1, 2]}})",
+        R"({"schema": 2})",
+        R"({"keys": {"t60Fund": 3})",                          // unterminated
+        R"({"kees": {}})",
+    };
+    for (const char* b : bad) {
+        InstrumentDesc x = base;
+        const bool ok = applyInstrumentOverride(x, b, &err);
+        CHECK(!ok, "accepted: %s", b);
+        CHECK(x.keys[30].t60Fund == base.keys[30].t60Fund, "rejected document still changed the instrument");
+    }
+}
+
 static void testDeterminism() {
     std::printf("[determinism] two renders are bit identical\n");
     std::vector<float> a, b, R;
@@ -686,6 +756,7 @@ int main(int argc, char** argv) {
         {"state", testStateAndParams},  {"subblock", testSubBlock},
         {"output", testOutputChain},    {"noise", testActionNoise},
         {"duplex", testDuplex},         {"midi", testMidiFile},
+        {"instrument", testInstrumentFile},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

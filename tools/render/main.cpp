@@ -3,12 +3,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include "MidiFile.h"
 #include "Score.h"
 #include "WavIO.h"
 #include "aether/Engine.h"
+#include "aether/InstrumentFile.h"
 
 using namespace aether;
 using namespace aether::tools;
@@ -20,6 +24,9 @@ static void usage() {
         "  --score FILE            text score: '<t> on|off|cc|silent <a> [<b>]'\n"
         "  --midi FILE.mid         Standard MIDI File (all channels; notes and CC 64/66/67)\n"
         "  --events-out FILE       write the score that was rendered (text score format)\n"
+        "  --batch FILE            render many independent items with one design: lines\n"
+        "                          '= OUT.wav SECONDS' start an item, score lines follow;\n"
+        "                          the engine is reset between items\n"
         "  --scenario NAME         c4 | scale | chord | pedal | repetition | velocities | sympathetic\n"
         "  --seconds S             length (default: score end + 4 s)\n"
         "  --fs HZ                 sample rate (default 48000)\n"
@@ -28,7 +35,9 @@ static void usage() {
         "  --modal-from KEY        first key (0..88) using modal strings (default 64)\n"
         "  --rigid                 rigid bridge, no soundboard (test mode)\n"
         "  --param SYMBOL=VALUE    set a macro parameter (repeatable)\n"
-        "  --dump                  print the per-key design table and exit\n");
+        "  --instrument FILE.json  instrument override file (see core/include/aether/InstrumentFile.h)\n"
+        "  --dump                  print the per-key design table and exit\n"
+        "  --dump-json FILE        write the per-key model values (JSON) and exit\n");
 }
 
 static Score scenario(const std::string& name) {
@@ -52,6 +61,7 @@ int main(int argc, char** argv) {
     int block = 128;
     EngineOptions opt;
     bool dump = false;
+    std::string dumpJson, instrumentFile, batchFile;
     Engine eng;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -68,6 +78,9 @@ int main(int argc, char** argv) {
         else if (a == "--modal-from") opt.modalFromKey = std::atoi(next().c_str());
         else if (a == "--rigid") opt.rigidBridge = true;
         else if (a == "--dump") dump = true;
+        else if (a == "--dump-json") dumpJson = next();
+        else if (a == "--instrument") instrumentFile = next();
+        else if (a == "--batch") batchFile = next();
         else if (a == "--param") {
             std::string kv = next();
             const size_t eq = kv.find('=');
@@ -76,7 +89,54 @@ int main(int argc, char** argv) {
             eng.setParam(static_cast<ParamId>(idx), float(std::atof(kv.substr(eq + 1).c_str())));
         } else { usage(); return a == "--help" || a == "-h" ? 0 : 1; }
     }
+    if (!instrumentFile.empty()) {
+        InstrumentDesc d = makeConcertGrand();
+        std::string err;
+        if (!loadInstrumentFile(instrumentFile, d, &err)) {
+            std::fprintf(stderr, "%s: %s\n", instrumentFile.c_str(), err.c_str());
+            return 1;
+        }
+        eng.setInstrument(d);
+    }
     eng.prepare(fs, block, opt);
+
+    if (!dumpJson.empty()) {
+        // Model values per key, for comparison with measurements.
+        std::FILE* f = std::fopen(dumpJson.c_str(), "w");
+        if (!f) { std::fprintf(stderr, "cannot write %s\n", dumpJson.c_str()); return 1; }
+        const CoeffSet& cs = eng.activeCoefficients();
+        const InstrumentDesc& d = eng.instrument();
+        std::fprintf(f, "{\n \"name\": \"%s\",\n \"fs\": %.0f,\n \"keys\": [\n", d.name.c_str(), fs);
+        for (int k = 0; k < kNumKeys; ++k) {
+            const KeyCoeffs& kc = cs.keys[k];
+            const KeySpec& s = d.keys[k];
+            const auto ph = deriveString(s, kc.f0[0], 1.0);
+            double f0 = 0;
+            std::string f0s;
+            for (int i = 0; i < kc.numStrings; ++i) {
+                f0 += kc.f0[i] / kc.numStrings;
+                char b[32];
+                std::snprintf(b, sizeof b, "%s%.6f", i ? ", " : "", double(kc.f0[i]));
+                f0s += b;
+            }
+            std::fprintf(f,
+                         "  {\"key\": %d, \"midi\": %d, \"model\": \"%s\", \"numStrings\": %d, \"f0\": %.6f, "
+                         "\"B\": %.6e, \"nominalB\": %.6e, \"Z\": %.4f, \"length\": %.5f, \"coreDiameter\": %.6e, "
+                         "\"tensionTarget\": %.3f, \"strikeRatio\": %.5f, \"t60Fund\": %.5f, \"t60At4k\": %.5f, "
+                         "\"bridgeImpedance\": %.3f, \"damperT60\": %.5f, \"unisonCents\": %.5f, \"f0s\": [%s], "
+                         "\"duplexRatio\": %.5f, \"duplexT60\": %.5f, \"tuneCents\": %.4f, "
+                         "\"hammer\": {\"mass\": %.6f, \"forceAt1mm\": %.4f, \"p\": %.4f, \"eps\": %.4f, "
+                         "\"tau0\": %.4e}}%s\n",
+                         k, k + kFirstMidiNote, kc.model == StringModel::Waveguide ? "dwg" : "modal", kc.numStrings, f0,
+                         double(kc.B), nominalB(s), ph.Z, s.length, s.coreDiameter, s.tensionTarget, s.strikeRatio,
+                         s.t60Fund, s.t60At4k, s.bridgeImpedance, s.damperT60, s.unisonCents, f0s.c_str(), s.duplexRatio,
+                         s.duplexT60, s.tuneCents, s.hammer.mass, s.hammer.forceAt1mm, s.hammer.p, s.hammer.eps,
+                         s.hammer.tau0, k + 1 < kNumKeys ? "," : "");
+        }
+        std::fprintf(f, " ]\n}\n");
+        std::fclose(f);
+        return 0;
+    }
 
     if (dump) {
         const CoeffSet& cs = eng.activeCoefficients();
@@ -108,6 +168,41 @@ int main(int argc, char** argv) {
                 std::printf(" %.1fms/%.3f", 1000.0 * oc.erDelay[m][t] / fs, oc.erGain[m][t]);
             std::printf("\n");
         }
+        return 0;
+    }
+
+    if (!batchFile.empty()) {
+        std::ifstream in(batchFile);
+        if (!in) { std::fprintf(stderr, "cannot read %s\n", batchFile.c_str()); return 1; }
+        struct Item { std::string out; double seconds; Score score; };
+        std::vector<Item> items;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream ss(line);
+            if (line[0] == '=') {
+                std::string eq; Item it; ss >> eq >> it.out >> it.seconds;
+                if (it.out.empty() || !(it.seconds > 0)) { std::fprintf(stderr, "bad batch line: %s\n", line.c_str()); return 1; }
+                items.push_back(std::move(it));
+                continue;
+            }
+            if (items.empty()) { std::fprintf(stderr, "score line before the first item: %s\n", line.c_str()); return 1; }
+            double t; std::string type; int a = 0, b = 0;
+            if (!(ss >> t >> type >> a)) continue;
+            ss >> b;
+            Score& sc = items.back().score;
+            if (type == "on") sc.on(t, a, b);
+            else if (type == "off") sc.off(t, a, b ? b : 64);
+            else if (type == "cc") sc.cc(t, a, b);
+            else if (type == "silent") sc.silent(t, a);
+        }
+        for (Item& it : items) {
+            eng.reset();
+            std::vector<float> L, R;
+            renderScore(eng, it.score, it.seconds, block, L, R);
+            if (!writeWavFloat(it.out, L, R, int(fs))) { std::fprintf(stderr, "cannot write %s\n", it.out.c_str()); return 1; }
+        }
+        std::printf("%zu items rendered, watchdog resets %d\n", items.size(), eng.stats().watchdogResets);
         return 0;
     }
 

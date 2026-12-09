@@ -428,7 +428,7 @@ std::array<double, kNumKeys> computeTuning(const InstrumentDesc& d, double a4, d
     for (int k = 61; k < kNumKeys; ++k) cents[k] = cents[k - 12] + octUp(k - 12);
     for (int k = 35; k >= 0; --k) cents[k] = cents[k + 12] - octUp(k);
     for (int k = 0; k < kNumKeys; ++k)
-        f[k] = equalTemperedHz(k, a4) * std::pow(2.0, stretch * cents[k] / 1200.0);
+        f[k] = equalTemperedHz(k, a4) * std::pow(2.0, (stretch * cents[k] + d.keys[k].tuneCents) / 1200.0);
     return f;
 }
 

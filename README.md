@@ -76,16 +76,18 @@ The file is `~/.config/aetherhammer/device.conf` (or `$XDG_CONFIG_HOME/aetherham
 max_quality = standard   # eco | standard | high
 sub_block = 8            # bridge bus delay in samples (1..32)
 modal_from_key = 64      # first key (0 = A0) using modal strings
+instrument = ~/.config/aetherhammer/grand.json   # optional instrument override file
 ```
 
 ## Tools
 
 | Tool | Purpose |
 | --- | --- |
-| `aether-render` | Offline rendering to float WAV.<br>• `--scenario c4\|scale\|chord\|pedal\|repetition\|velocities\|sympathetic`<br>• `--score file.txt` (lines `t on|off|cc|silent a [b]`)<br>• `--midi file.mid` (Standard MIDI File, all channels, CC 64/66/67), `--events-out` writes the score<br>• `--param symbol=value`, `--rigid` (no soundboard)<br>• `--dump` prints the per-key design table |
+| `aether-render` | Offline rendering to float WAV.<br>• `--scenario c4\|scale\|chord\|pedal\|repetition\|velocities\|sympathetic`<br>• `--score file.txt` (lines `t on|off|cc|silent a [b]`)<br>• `--midi file.mid` (Standard MIDI File, all channels, CC 64/66/67), `--events-out` writes the score<br>• `--param symbol=value`, `--rigid` (no soundboard)<br>• `--instrument file.json` instrument override file<br>• `--batch file.txt` many independent notes with one design<br>• `--dump` prints the per-key design table, `--dump-json` the per-key model values |
 | `aether-bench` | Realtime load for idle, typical and worst-case (pedal, 10-key ff clusters) at all three quality levels.<br>Reports mean load, p99 and max block time, ns per sample, and cycles per sample with `--cpu-ghz`.<br>`AETHER_BENCH_MAXAT=1` also prints when the slowest block occurred. |
 | `aether-clap-smoke` | Minimal CLAP host. It checks background design, note playback, a rebuild during playback, and state round-trip. |
 | `tools/python/refcompare.py` | Compares a render against a recording of the same MIDI and tunes parameters to it. See [Calibration against recordings](#calibration-against-recordings). |
+| `tools/python/measure.py` | Measures a piano from single-note recordings and fits the instrument description to it. See [Instrument description](#instrument-description). |
 | `tools/python/analyze.py` | `partials`: fits f0 and B, reports cents error and T60 per partial.<br>`decay`: Schroeder T20 and T30.<br>`design`: summarises a `--dump` table.<br>Needs NumPy and SciPy. |
 
 Example:
@@ -135,13 +137,62 @@ Recommended reference: [MAESTRO](https://magenta.tensorflow.org/datasets/maestro
 
 Limits:
 
-- Only the 28 macro parameters are tunable. String losses, hammer felt per key, board modes and noise spectra live in `InstrumentDesc`; exposing them needs an override file (not built yet).
+- Only the 28 macro parameters are tunable here. String losses, tuning, inharmonicity, strike point and dampers come from single notes instead; see [Instrument description](#instrument-description).
 - The reference piano is a different instrument (scale, felt, room). The optimum is the closest macro setting, not a match.
 - Alignment is a constant offset. Recordings that drift against their MIDI need `--start`/`--end` windows of a minute or less.
 
+### Instrument description
+
+The built-in concert grand is a set of anchor curves over the 88 keys (`core/src/Instrument.cpp`). An override file changes them without recompiling. Load it with `aether-render --instrument file.json`, or in the plugin with `instrument =` in `device.conf`. The format is documented in `core/include/aether/InstrumentFile.h`:
+
+```json
+{
+  "schema": 1,
+  "name": "Calibrated grand",
+  "keys": {
+    "t60Fund":     {"scale": [[0, 0.9], [39, 1.1], [87, 1.0]]},
+    "hammer.mass": {"set":   [[0, 0.011], [87, 0.004]]},
+    "tuneCents":   {"add":   [[0, -4.0], [87, 6.0]]},
+    "B":           {"scale": [[20, 1.2], [60, 0.9]]}
+  },
+  "board": {"lossFactor": 0.025}
+}
+```
+
+Curves are `[key, value]` anchors (key 0 = A0), interpolated between anchors and held constant beyond the first and last. `B` is a target: the core diameter is solved so that the string has that inharmonicity. `tuneCents` adds to the computed stretch tuning. Unknown fields and malformed documents are rejected, and the instrument stays unchanged.
+
+`tools/python/measure.py` fits such a file to single-note recordings:
+
+```bash
+python3 tools/python/measure.py scan samples/ --out notes.csv
+```
+
+```bash
+python3 tools/python/measure.py fit notes.csv --out grand.json
+```
+
+`scan` reads note names (C4, Db5, A#0) and dynamics (pp…ff, or Salamander-style v1…v16) from file names. It splits files that contain several notes and writes a manifest (file, midi, vel, start, release, end). Check the manifest by hand. WAV and AIFF are read directly; convert FLAC first.
+
+| Field | Measured as | Self-test, clean / −70 dB noise (median, 90th percentile) |
+| --- | --- | --- |
+| `B` | Stiff-string fit of the partial frequencies | 0.4 % / 0.4 %; p90 4.7 % / 5.7 % |
+| `tuneCents` | f1 against the model's stretch; the common offset goes to `tuning_a4` | 0.13 c / 0.07 c; p90 0.5 c |
+| `t60Fund` | Mean decay rate of the lowest partial while the key is held | 1.4 % / 4.6 %; p90 9 % / 16 % |
+| `t60At4k` | Decay rate against f² over the partials up to 6 kHz, read at 3 kHz | 10 % / 23 %; p90 22 % / 33 % |
+| `damperT60` | Broadband decay after release (needs notes released after about 1 s) | 2 % / 1 %; p90 18 % / 8 % |
+| `strikeRatio` | Comb notches \|sin(πnβ)\| in the initial partial levels (needs ≥ 10 partials: bass and tenor) | 0.3 % / 0.1 % |
+
+How the fit works: every quantity is measured twice with the same code, on the recording and on an AETHERHAMMER render of the same note (same key, velocity, hold time). The override is corrected by the ratio, smoothed across keys. Estimator bias cancels that way, and the measured values never have to equal the model's spec values. The render is measured over the same partials and dB ranges as the recording, so a noise floor in the recording does not bias the decays. Later iterations divide the correction by the sensitivity measured in the previous one (a secant step). That matters for the decays: the bridge carries part of the loss, so the measured decay moves only 0.4–0.7× as far as `t60Fund` or `t60At4k`.
+
+`selftest` renders a reference with a known instrument (B, both losses, damper, strike point and tuning all changed), fits it back from the default grand in 3 iterations (about 3 minutes), and reports the errors in the table above. `--noise-db -70` turns the reference into 44.1 kHz, 16-bit audio with a noise floor first.
+
+Not fitted (reported only): beat rates, because in the model they come from bridge coupling as much as from unison detuning; and duplex peaks, which are too weak to find in most notes. Hammers and soundboard are not measured; they need a fit with simulation in the loop on the attack spectra, which is the next step.
+
+Recording a calibration set: per key (every 2–3 keys is enough), one note at mf left to ring for at least 5 s in the bass and 2 s in the treble, and one note released after 1 s. Use close microphones in a dry room; reverberation lengthens the measured decays and hides the damper.
+
 ## Validation (tests/test_main.cpp)
 
-`aether-tests` runs these checks (178 in total). All pass on x86-64. Physics tests run with the room and the action noises off.
+`aether-tests` runs these checks (207 in total). All pass on x86-64. Physics tests run with the room and the action noises off.
 
 | Test | Criterion | Result |
 | --- | --- | --- |
@@ -158,6 +209,7 @@ Limits:
 | output | ORTF 1.5 → 6 m loses 8–16 dB; closed lid quieter and darker; measured T60 within 0.8–1.25× nominal; room-off tail < −20 dB; no click on lid change | −14.8 dB; −7.9 dB; 1.15 s / 3.24 s for 1 s / 3 s |
 | noise | Each noise relative to a forte C4 (parameter at 1.0): key + key bed, back check, damper landing, pedal press and release, damper lift with held keys. A pedal without noise is exactly silent. | −31, −36, −39, −28 / −50, −30 dB |
 | midi | Standard MIDI File reader: tempo map across tracks, running status, velocity-0 note-off, pedal CC, garbage rejected | passes |
+| instrument | Override file: scale/set/add curves, log interpolation, B targets to 1e-6, tuning offset reaches the designed strings (10.000 c), 9 malformed documents rejected without side effects | passes |
 | duplex | E5 duplex at 2.8–4.3 × f0, raised by the Duplex parameter, difference 12–50 dB below the note | 3.46 × f0, −37 dB |
 
 ## Performance
@@ -192,7 +244,7 @@ Max block times on the container sometimes exceed 100 %. Those spikes come from 
 
 1. Benchmark gate on the uConsole itself, including thermals, plus 10 minutes in Phosphor with xrun and allocation counters.
 2. Treble hammer brightness: from about C5 up, the spectral centroid barely grows with velocity (ff/pp ratio ≈ 1.0 at key 75). Hammer felt parameters need calibration against recordings; this is M5 calibration step 3.
-3. Calibration against recordings: action noise spectra and levels, duplex level, case modes, high-band envelope and microphone presets come from literature values and level targets. None is fitted to a reference instrument yet.
+3. Calibration against recordings: the tools exist (`refcompare.py`, `measure.py`), no reference has been fitted yet. Still from literature values: hammers, soundboard, action noise spectra and levels, duplex level, case modes, high-band envelope, microphone presets. A hammer fit on attack spectra with simulation in the loop is the next tool.
 4. Optional worker threads per string group (single-threaded by default).
 5. Phosphor host fix: check the program-change flag before the hidden-parameter filter, so MIDI program change reaches DPF's program parameter.
 6. The CLAP descriptor has no version string (a DPF TODO).

@@ -37,6 +37,7 @@ struct KeySpec {
     // Rear duplex: free segment between bridge and hitch pin (0 = none).
     double duplexRatio   = 0.0;     // segment fundamental / string fundamental (= L / L_duplex)
     double duplexT60     = 0.5;     // s, felt and hitch-pin losses
+    double tuneCents     = 0.0;     // tuner's offset on top of the computed stretch
 };
 
 struct BoardSpec {
