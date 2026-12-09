@@ -82,9 +82,10 @@ modal_from_key = 64      # first key (0 = A0) using modal strings
 
 | Tool | Purpose |
 | --- | --- |
-| `aether-render` | Offline rendering to float WAV.<br>• `--scenario c4\|scale\|chord\|pedal\|repetition\|velocities\|sympathetic`<br>• `--score file.txt` (lines `t on|off|cc|silent a [b]`)<br>• `--param symbol=value`, `--rigid` (no soundboard)<br>• `--dump` prints the per-key design table |
+| `aether-render` | Offline rendering to float WAV.<br>• `--scenario c4\|scale\|chord\|pedal\|repetition\|velocities\|sympathetic`<br>• `--score file.txt` (lines `t on|off|cc|silent a [b]`)<br>• `--midi file.mid` (Standard MIDI File, all channels, CC 64/66/67), `--events-out` writes the score<br>• `--param symbol=value`, `--rigid` (no soundboard)<br>• `--dump` prints the per-key design table |
 | `aether-bench` | Realtime load for idle, typical and worst-case (pedal, 10-key ff clusters) at all three quality levels.<br>Reports mean load, p99 and max block time, ns per sample, and cycles per sample with `--cpu-ghz`.<br>`AETHER_BENCH_MAXAT=1` also prints when the slowest block occurred. |
 | `aether-clap-smoke` | Minimal CLAP host. It checks background design, note playback, a rebuild during playback, and state round-trip. |
+| `tools/python/refcompare.py` | Compares a render against a recording of the same MIDI and tunes parameters to it. See [Calibration against recordings](#calibration-against-recordings). |
 | `tools/python/analyze.py` | `partials`: fits f0 and B, reports cents error and T60 per partial.<br>`decay`: Schroeder T20 and T30.<br>`design`: summarises a `--dump` table.<br>Needs NumPy and SciPy. |
 
 Example:
@@ -97,9 +98,50 @@ Example:
 python3 tools/python/analyze.py partials c4.wav --midi 60 --t60
 ```
 
+## Calibration against recordings
+
+`tools/python/refcompare.py` renders a MIDI file, aligns a recording of the same performance to it and compares the two on features, not on waveforms. Two different pianos never match sample by sample; features say which parameter set is closer.
+
+| Feature | Measured on | Mostly moved by |
+| --- | --- | --- |
+| `ltas` | Third-octave long-term spectrum, mean removed | mic distance, lid, board level |
+| `spectro` | Third-octave band energies frame by frame, level offset removed | everything |
+| `vel_slope` | Attack level against MIDI velocity, per register (isolated onsets only) | `vel_curve` |
+| `brightness` | Attack spectral centroid / f0, per register, soft and loud | `inton_*`, `strike_point` |
+| `decay` | Decay rate of the strongest of partials 1–3 on held notes with no new onset for 0.7 s | string losses (not a macro parameter yet) |
+| `free_decay` | Broadband decay in the 0.4 s after the last damper falls | `reverb_time`, `room_size` |
+
+Notes, onsets and damper times come from the MIDI events, so polyphony only hides material, it does not corrupt it. Features with too few samples are reported as `n/a` and left out of the cost.
+
+```bash
+python3 tools/python/refcompare.py compare --ref take.wav --midi take.mid --start 0 --end 90
+```
+
+```bash
+python3 tools/python/refcompare.py tune --ref take.wav --midi take.mid --end 90 --config tools/python/tune_room.json --log room.csv --out room.json
+```
+
+```bash
+python3 tools/python/refcompare.py tune --ref take.wav --midi take.mid --end 90 --config tools/python/tune_instrument.json --log inst.csv --out inst.json
+```
+
+Tune in two stages. `tune_room.json` fits microphones, room and board level first. Copy its result into `fixed` of `tune_instrument.json`, which then fits velocity curve, intonation, strike point and duplex. Otherwise the optimiser uses the hammers to fix room colour.
+
+The optimiser is bounded Nelder–Mead over normalised parameter ranges, starting from a simplex with steps of 25 % of each range (`"method": "powell"` is available). Powell did worse in the self-test: `vel_curve` and `board_level` partly compensate `inton_mid`, and it spent its budget on fine line searches. Each evaluation re-renders the window, so cost per step is the design time (about 3 s when a rebuild parameter changes) plus the render. 90 s of music gives roughly 15 s per step; 150 steps take 30–40 minutes.
+
+`selftest` renders a 40 s synthetic reference with `vel_curve` 1.6, `inton_mid` 0.5 and `board_level` 1.4, then tunes from the defaults. After 60 evaluations (8 minutes) it finds 1.604, 0.511 and 1.402, at most 0.6 % of the range off. This only shows that the features and the optimiser can identify these parameters; it says nothing about a real piano. `selftest --quick` (in CI) checks that a render compared with itself costs 0. Alignment finds a 1.234 s offset in a 44.1 kHz, 16-bit, noisy copy to within 0.1 ms.
+
+Recommended reference: [MAESTRO](https://magenta.tensorflow.org/datasets/maestro) (Yamaha Disklavier, MIDI and audio aligned to about 3 ms, CC BY-NC-SA 4.0). Its velocities are the Disklavier's own measurement, so `vel_curve` has to be fitted, not assumed. Its recordings include the hall, so tune the room first.
+
+Limits:
+
+- Only the 28 macro parameters are tunable. String losses, hammer felt per key, board modes and noise spectra live in `InstrumentDesc`; exposing them needs an override file (not built yet).
+- The reference piano is a different instrument (scale, felt, room). The optimum is the closest macro setting, not a match.
+- Alignment is a constant offset. Recordings that drift against their MIDI need `--start`/`--end` windows of a minute or less.
+
 ## Validation (tests/test_main.cpp)
 
-`aether-tests` runs these checks (171 in total). All pass on x86-64. Physics tests run with the room and the action noises off.
+`aether-tests` runs these checks (178 in total). All pass on x86-64. Physics tests run with the room and the action noises off.
 
 | Test | Criterion | Result |
 | --- | --- | --- |
@@ -115,6 +157,7 @@ python3 tools/python/analyze.py partials c4.wav --midi 60 --t60
 | subblock | Hybrid bus at 8 and 16 samples against sample-exact coupling: error < −20 dB, f1 < 0.1 cent, decay < 1 %, sympathetic energy < 0.5 dB | 8: −34.0 dB, 16: −22.8 dB |
 | output | ORTF 1.5 → 6 m loses 8–16 dB; closed lid quieter and darker; measured T60 within 0.8–1.25× nominal; room-off tail < −20 dB; no click on lid change | −14.8 dB; −7.9 dB; 1.15 s / 3.24 s for 1 s / 3 s |
 | noise | Each noise relative to a forte C4 (parameter at 1.0): key + key bed, back check, damper landing, pedal press and release, damper lift with held keys. A pedal without noise is exactly silent. | −31, −36, −39, −28 / −50, −30 dB |
+| midi | Standard MIDI File reader: tempo map across tracks, running status, velocity-0 note-off, pedal CC, garbage rejected | passes |
 | duplex | E5 duplex at 2.8–4.3 × f0, raised by the Duplex parameter, difference 12–50 dB below the note | 3.46 × f0, −37 dB |
 
 ## Performance

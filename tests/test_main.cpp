@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "Analysis.h"
+#include "MidiFile.h"
 #include "Score.h"
 #include "aether/Engine.h"
 #include "aether/Rng.h"
@@ -583,6 +584,40 @@ static void testDuplex() {
     CHECK(rel > -50 && rel < -12, "duplex difference %+.1f dB", rel);
 }
 
+// Standard MIDI File reader: tempo map across tracks, running status,
+// note-on with velocity 0 as note-off, pedal controllers.
+static void testMidiFile() {
+    std::printf("[midi] standard MIDI file reader\n");
+    const std::vector<uint8_t> smf = {
+        'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 1, 0, 2, 0x01, 0xe0, // format 1, 2 tracks, 480 ticks/quarter
+        'M', 'T', 'r', 'k', 0, 0, 0, 19,
+        0x00, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20,               // 120 bpm
+        0x87, 0x40, 0xff, 0x51, 0x03, 0x03, 0xd0, 0x90,         // tick 960: 240 bpm
+        0x00, 0xff, 0x2f, 0x00,
+        'M', 'T', 'r', 'k', 0, 0, 0, 25,
+        0x00, 0x90, 60, 100,                                    // tick 0: C4 on
+        0x83, 0x60, 60, 0,                                      // tick 480: running status, velocity 0 = off
+        0x00, 0xb0, 64, 127,                                    // sustain down
+        0x00, 0xb0, 7, 90,                                      // volume: dropped
+        0x87, 0x40, 0x90, 64, 80,                               // tick 1440: E4 on
+        0x00, 0xff, 0x2f, 0x00,
+    };
+    Score sc;
+    std::string err;
+    CHECK(parseMidi(smf, sc, &err), "parse failed: %s", err.c_str());
+    CHECK(sc.events.size() == 4, "%zu events", sc.events.size());
+    if (sc.events.size() == 4) {
+        const auto& e = sc.events;
+        CHECK(e[0].ev.type == EventType::NoteOn && e[0].ev.data1 == 60 && e[0].ev.data2 == 100 && e[0].time == 0.0,
+              "first event");
+        CHECK(e[1].ev.type == EventType::NoteOff && std::fabs(e[1].time - 0.5) < 1e-9, "note-off at %.4f s", e[1].time);
+        CHECK(e[2].ev.type == EventType::Controller && e[2].ev.data1 == 64 && e[2].ev.data2 == 127, "sustain");
+        CHECK(e[3].ev.data1 == 64 && std::fabs(e[3].time - 1.25) < 1e-9, "tempo map: %.4f s (1.25)", e[3].time);
+    }
+    Score bad;
+    CHECK(!parseMidi({'R', 'I', 'F', 'F'}, bad), "garbage accepted");
+}
+
 static void testDeterminism() {
     std::printf("[determinism] two renders are bit identical\n");
     std::vector<float> a, b, R;
@@ -650,7 +685,7 @@ int main(int argc, char** argv) {
         {"determinism", testDeterminism}, {"realtime", testNoAllocation},
         {"state", testStateAndParams},  {"subblock", testSubBlock},
         {"output", testOutputChain},    {"noise", testActionNoise},
-        {"duplex", testDuplex},
+        {"duplex", testDuplex},         {"midi", testMidiFile},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

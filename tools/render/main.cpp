@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 
+#include "MidiFile.h"
 #include "Score.h"
 #include "WavIO.h"
 #include "aether/Engine.h"
@@ -17,6 +18,8 @@ static void usage() {
         "usage: aether-render [options]\n"
         "  --out FILE.wav          output (default out.wav)\n"
         "  --score FILE            text score: '<t> on|off|cc|silent <a> [<b>]'\n"
+        "  --midi FILE.mid         Standard MIDI File (all channels; notes and CC 64/66/67)\n"
+        "  --events-out FILE       write the score that was rendered (text score format)\n"
         "  --scenario NAME         c4 | scale | chord | pedal | repetition | velocities | sympathetic\n"
         "  --seconds S             length (default: score end + 4 s)\n"
         "  --fs HZ                 sample rate (default 48000)\n"
@@ -44,7 +47,7 @@ static Score scenario(const std::string& name) {
 }
 
 int main(int argc, char** argv) {
-    std::string out = "out.wav", scoreFile, scen;
+    std::string out = "out.wav", scoreFile, scen, midiFile, eventsOut;
     double seconds = -1, fs = 48000;
     int block = 128;
     EngineOptions opt;
@@ -56,6 +59,8 @@ int main(int argc, char** argv) {
         if (a == "--out") out = next();
         else if (a == "--score") scoreFile = next();
         else if (a == "--scenario") scen = next();
+        else if (a == "--midi") midiFile = next();
+        else if (a == "--events-out") eventsOut = next();
         else if (a == "--seconds") seconds = std::atof(next().c_str());
         else if (a == "--fs") fs = std::atof(next().c_str());
         else if (a == "--block") block = std::atoi(next().c_str());
@@ -108,9 +113,25 @@ int main(int argc, char** argv) {
 
     Score score;
     if (!scoreFile.empty() && !score.load(scoreFile)) { std::fprintf(stderr, "cannot read %s\n", scoreFile.c_str()); return 1; }
+    if (!midiFile.empty()) {
+        std::string err;
+        if (!loadMidi(midiFile, score, &err)) { std::fprintf(stderr, "%s: %s\n", midiFile.c_str(), err.c_str()); return 1; }
+    }
     if (!scen.empty()) score = scenario(scen);
     if (score.events.empty()) score = scenario("c4");
     if (seconds <= 0) seconds = score.end() + 4.0;
+
+    if (!eventsOut.empty()) {
+        std::FILE* f = std::fopen(eventsOut.c_str(), "w");
+        if (!f) { std::fprintf(stderr, "cannot write %s\n", eventsOut.c_str()); return 1; }
+        score.sort();
+        for (const TimedEvent& e : score.events) {
+            const char* type = e.ev.type == EventType::NoteOn ? "on" : e.ev.type == EventType::NoteOff ? "off"
+                             : e.ev.type == EventType::Controller ? "cc" : "silent";
+            std::fprintf(f, "%.6f %s %d %d\n", e.time, type, e.ev.data1, e.ev.data2);
+        }
+        std::fclose(f);
+    }
 
     std::vector<float> L, R;
     renderScore(eng, score, seconds, block, L, R);
