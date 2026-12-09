@@ -1,13 +1,13 @@
 {
-  "_comment": "Microphones, room and the radiation envelope's corners against the music section of calibration.mid (--start 652.3 --end 697.2) for a take recorded in a room. Run once per mic_preset (0 player, 1 AB close, 2 ORTF, 3 hall far) and keep the best; --instrument-out writes the fitted case fields on top of --instrument. Set vel_curve to the value measure.py hammers printed and tuning_a4 to the take's pitch. Decay is left out: it belongs to the strings.",
+  "_comment": "Microphones, room and the radiation envelope's corners against the music section of calibration.mid (--start 652.3 --end 697.2) for a take recorded in a room. Run once per mic_preset (0 player, 1 AB close, 2 ORTF, 3 hall far) and keep the best; --instrument-out writes the fitted case fields on top of --instrument. Set vel_curve to the value measure.py hammers printed and tuning_a4 to the take's pitch. Decay is left out: it belongs to the strings. The corners start at the values fitted to the reference take (45 Hz, 5 kHz, order 3): Nelder-Mead barely moves them from wherever they start, so check a coarse grid of case.radLpHz and case.radLpOrder with compare first.",
   "params": {
     "mic_distance":    [0.3, 4.0, 1.5],
     "board_level":     [0.5, 2.0, 1.0],
     "reverb_time":     [0.3, 1.2, 0.65],
     "room_size":       [0.0, 0.6, 0.2],
-    "case.radHpHz":    [25.0, 100.0, 60.0],
-    "case.radLpHz":    [3000.0, 14000.0, 7000.0],
-    "case.radLpOrder": [0.5, 3.0, 1.0]
+    "case.radHpHz":    [25.0, 100.0, 45.0],
+    "case.radLpHz":    [3000.0, 14000.0, 5000.0],
+    "case.radLpOrder": [0.5, 4.0, 3.0]
   },
   "fixed": {"room_on": 1, "mic_preset": 2, "lid": 2, "vel_curve": 0.85, "tuning_a4": 440.04},
   "weights": {"ltas": 1.0, "spectro": 1.0, "free_decay": 2.0, "brightness": 0.3, "vel_slope": 0.0, "decay": 0.0},
