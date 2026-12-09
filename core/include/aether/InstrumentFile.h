@@ -25,11 +25,11 @@
 //
 // Key fields: length, coreDiameter, tensionTarget, strikeRatio, t60Fund,
 // t60At4k, bridgeImpedance, damperT60, unisonCents, duplexRatio, duplexT60,
-// tuneCents, hProjection, hBridgeRatio, hHammer, hDetuneCents, hammer.mass,
+// tuneCents, hProjection, hBridgeRatio, hHammer, hDetuneCents, boardKnock, hammer.mass,
 // hammer.forceAt1mm, hammer.p, hammer.eps, hammer.tau0, B.
 // Board fields: firstModeHz, aspect, stiffRatio, torsionRatio, lossFactor,
 // modalMass. Case fields: caseFromBoard, highBandLoHz, highBandHiHz,
-// caseModeHz[6], caseModeQ[6].
+// radHpHz, radLpHz, radLpOrder, caseModeHz[6], caseModeQ[6].
 #include <string>
 
 #include "aether/Instrument.h"

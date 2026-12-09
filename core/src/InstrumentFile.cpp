@@ -187,6 +187,7 @@ const std::vector<std::pair<std::string, KeyField>>& keyFields() {
         {"hBridgeRatio", [](KeySpec& k) -> double& { return k.hBridgeRatio; }},
         {"hHammer", [](KeySpec& k) -> double& { return k.hHammer; }},
         {"hDetuneCents", [](KeySpec& k) -> double& { return k.hDetuneCents; }},
+        {"boardKnock", [](KeySpec& k) -> double& { return k.boardKnock; }},
         {"hammer.mass", [](KeySpec& k) -> double& { return k.hammer.mass; }},
         {"hammer.forceAt1mm", [](KeySpec& k) -> double& { return k.hammer.forceAt1mm; }},
         {"hammer.p", [](KeySpec& k) -> double& { return k.hammer.p; }},
@@ -198,7 +199,7 @@ const std::vector<std::pair<std::string, KeyField>>& keyFields() {
 
 bool positiveField(const std::string& n) {
     return n != "tuneCents" && n != "unisonCents" && n != "duplexRatio" && n != "hProjection" && n != "hHammer" &&
-           n != "hDetuneCents";
+           n != "hDetuneCents" && n != "boardKnock";
 }
 
 // Core diameter that gives inharmonicity B at the nominal pitch (B grows
@@ -313,7 +314,8 @@ bool applyInstrumentOverride(InstrumentDesc& dOut, const std::string& json, std:
             CaseSpec& c = d.caseSpec;
             if (!applyScalars(v, "case",
                               {{"caseFromBoard", &c.caseFromBoard}, {"highBandLoHz", &c.highBandLoHz},
-                               {"highBandHiHz", &c.highBandHiHz}},
+                               {"highBandHiHz", &c.highBandHiHz}, {"radHpHz", &c.radHpHz}, {"radLpHz", &c.radLpHz},
+                               {"radLpOrder", &c.radLpOrder}},
                               {{"caseModeHz", {c.caseModeHz, kNumCaseModes}}, {"caseModeQ", {c.caseModeQ, kNumCaseModes}}},
                               err))
                 return fail(err);

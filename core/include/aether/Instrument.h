@@ -48,7 +48,15 @@ struct KeySpec {
     double hBridgeRatio  = 10.0;    // horizontal / vertical bridge impedance
     double hHammer       = 0.15;    // share of the hammer force in the horizontal plane
     double hDetuneCents  = 0.15;    // pitch of the horizontal plane against the vertical
+    // Knock: share of the hammer's contact force that reaches the soundboard
+    // directly at the key's bridge zone (frame, and the string's quasi-static
+    // push on the bridge while the hammer holds it). The 0.5-4 ms pulse puts
+    // its energy at 100 Hz-1.5 kHz; the board modes make it ring (body).
+    // Default: 0 up to C4, rising to 0.4 at C5 (makeConcertGrand).
+    double boardKnock    = 0.0;
 };
+
+constexpr double kRefModalMass = 20.0;
 
 struct BoardSpec {
     double firstModeHz   = 48.0;   // (1,1) plate mode
@@ -56,7 +64,12 @@ struct BoardSpec {
     double stiffRatio    = 0.35;   // Dy / Dx (orthotropic, cross-grain incl. ribs)
     double torsionRatio  = 0.45;   // H / Dx
     double lossFactor    = 0.03;   // eta, sigma = pi * f * eta
-    double modalMass     = 20.0;   // kg, effective at the bridge (ribs, bridge mass)
+    // kg, effective at the bridge (ribs, bridge mass). Sets the coupling: how
+    // fast the strings drain into the board and how strongly the board drives
+    // other strings. The radiated low band and the case drive are normalised
+    // to kRefModalMass, so their level does not follow it (board_level and
+    // caseFromBoard set that).
+    double modalMass     = 20.0;
     double zoneX[kNumZones] = {0.78, 0.56, 0.38, 0.20};
     double zoneY[kNumZones] = {0.66, 0.48, 0.36, 0.28};
     unsigned seed = 0x5eedb0a2u;
@@ -79,7 +92,12 @@ struct CaseSpec {
     double caseModeHz[kNumCaseModes] = {98, 162, 245, 370, 560, 870};
     double caseModeQ[kNumCaseModes]  = {14, 18, 20, 22, 25, 25};
     double caseFromBoard = 0.02;  // rim excitation by the soundboard (relative)
-    double highBandLoHz = 250, highBandHiHz = 16000; // resonator bank range
+    // Resonator bank range. The bank also carries 50-250 Hz: the modal low
+    // band alone (monopole weights) leaves the bass partials 15-30 dB short.
+    double highBandLoHz = 50, highBandHiHz = 16000;
+    // Envelope of the radiated high band: first-order high-pass at radHpHz,
+    // low-pass of order radLpOrder (need not be whole) at radLpHz.
+    double radHpHz = 60, radLpHz = 7000, radLpOrder = 1.0;
     unsigned seed = 0xca5e0123u;
 };
 

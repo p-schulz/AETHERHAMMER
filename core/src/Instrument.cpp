@@ -70,6 +70,10 @@ InstrumentDesc makeConcertGrand() {
         s.zone = k < 26 ? 0 : (k < 48 ? 1 : (k < 68 ? 2 : 3));
         s.hasDamper = true; // the damperless region is a runtime parameter
         s.damperT60 = interp({{0, 1.0}, {39, 0.3}, {69, 0.15}, {87, 0.15}}, k);
+        // knock: none in the bass and middle (the key bed covers it), full
+        // from C5 up, where the reference's knock below f0 is 10-16 dB above
+        // what the strings and the key bed give
+        s.boardKnock = interp({{0, 0.0}, {39, 0.0}, {51, 0.4}, {87, 0.4}}, k, false);
         s.unisonCents = 0.6;
         // Rear duplex from the upper tenor up. Segments are tuned roughly to
         // the twelfth in the tenor and to the double octave in the treble,

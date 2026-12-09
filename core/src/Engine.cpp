@@ -27,7 +27,7 @@ constexpr float kRumbleN    = 1.5f;
 constexpr float kKickN      = 0.3f;    // damper leaving the string
 constexpr float kDuplexRad  = 28.0f;   // duplex radiation share (see processSubBlock)
 constexpr float kFriction   = 0.15f;   // damper landing: force per (Z * string velocity)
-constexpr float kOutScale = 46.0f;       // bridge velocity (m/s) -> full scale (default ORTF 3 m, room on): C4 v127 ~ -9 dBFS
+constexpr float kOutScale = 31.0f;       // bridge velocity (m/s) -> full scale (default ORTF 3 m, room on): C4 v127 ~ -11 dBFS, pedal scenario ~ -4.6 dBFS
 
 // Flush denormals to zero for the duration of process().
 struct DenormalGuard {
@@ -583,6 +583,7 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
                 F = hammerStep(h, kc.hammer, ysPred, compliance);
                 if (h.released && h.releaseAt < 0) h.releaseAt = s;
                 h.ys = ysPred + compliance * F;
+                zf[s] += kc.knock * float(F);   // knock: straight into the board
                 if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = float(F);
                 // the felt also pushes the string sideways a little
                 if (hOn && F != 0.0) {
@@ -733,7 +734,7 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
         }
         const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = yR * FbSum + vb;
-        zf[s] += FbSum + kap * FbH;
+        zf[s] += FbSum + kap * FbH + kc.knock * Fhammer;
         if (kc.duplex.numModes) {
             const float fd = duplexStep(c, kc.duplex, yR * FbSum);
             zf[s] += duplexBridge * fd;

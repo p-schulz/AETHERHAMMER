@@ -125,13 +125,13 @@ int main(int argc, char** argv) {
                          "\"tensionTarget\": %.3f, \"strikeRatio\": %.5f, \"t60Fund\": %.5f, \"t60At4k\": %.5f, "
                          "\"bridgeImpedance\": %.3f, \"damperT60\": %.5f, \"unisonCents\": %.5f, \"f0s\": [%s], "
                          "\"duplexRatio\": %.5f, \"duplexT60\": %.5f, \"tuneCents\": %.4f, "
-                         "\"hProjection\": %.4f, \"hBridgeRatio\": %.4f, \"hHammer\": %.4f, \"hDetuneCents\": %.4f, "
+                         "\"hProjection\": %.4f, \"hBridgeRatio\": %.4f, \"hHammer\": %.4f, \"hDetuneCents\": %.4f, \"boardKnock\": %.5f, "
                          "\"hammer\": {\"mass\": %.6f, \"forceAt1mm\": %.4f, \"p\": %.4f, \"eps\": %.4f, "
                          "\"tau0\": %.4e}}%s\n",
                          k, k + kFirstMidiNote, kc.model == StringModel::Waveguide ? "dwg" : "modal", kc.numStrings, f0,
                          double(kc.B), nominalB(s), ph.Z, s.length, s.coreDiameter, s.tensionTarget, s.strikeRatio,
                          s.t60Fund, s.t60At4k, s.bridgeImpedance, s.damperT60, s.unisonCents, f0s.c_str(), s.duplexRatio,
-                         s.duplexT60, s.tuneCents, s.hProjection, s.hBridgeRatio, s.hHammer, s.hDetuneCents, s.hammer.mass, s.hammer.forceAt1mm, s.hammer.p, s.hammer.eps,
+                         s.duplexT60, s.tuneCents, s.hProjection, s.hBridgeRatio, s.hHammer, s.hDetuneCents, s.boardKnock, s.hammer.mass, s.hammer.forceAt1mm, s.hammer.p, s.hammer.eps,
                          s.hammer.tau0, k + 1 < kNumKeys ? "," : "");
         }
         std::fprintf(f, " ]\n}\n");

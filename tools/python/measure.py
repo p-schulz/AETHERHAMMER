@@ -808,27 +808,69 @@ def apply_corrections(doc, corr):
 # The velocity section of the calibration MIDI plays a few keys at 8 velocities
 # each. Per key, the hammer's stiffness (forceAt1mm, as a factor) and exponent
 # (p, as an offset) are fitted so that the render reproduces how the
-# fundamental's level and the attack's brightness change with velocity; the
-# velocity curve parameter is shared by all keys. Absolute level and absolute
-# brightness are left out: they also depend on microphones and radiation.
+# fundamental's level and the attack's brightness change with velocity, and
+# the shape of the attack's partial spectrum: the strongest partial in each
+# third octave from f0 to 12.7 kHz in the first 100 ms, with the mean level
+# removed. The velocity curve parameter is shared by all keys. Absolute level
+# is left out: it also depends on microphones and radiation. The partial
+# spectrum is what a too stiff hammer changes most (the attack sounds
+# plucked, like a harpsichord); level and brightness shapes alone leave the
+# stiffness free by a factor of 30. Where the reference has nothing above
+# its noise floor, only a render that is louder counts. Bands below 250 Hz
+# are shown but not fitted: there the board's modal low band sets the level.
 
-def attack_features(x, fs, midi, t_on):
-    """Level of the fundamental 50-350 ms after the onset (dB) and attack
-    brightness: energy from max(1.5 f0, 300 Hz) to 12 kHz against the energy
-    below that edge (down to 0.8 f0), in the first 100 ms (dB)."""
-    fn = midi_hz(midi)
-    f, db = spectrum(x, fs, t_on + 0.05, 0.3)
+ENV_BANDS = 31.5 * 2.0 ** (np.arange(27) / 3.0)   # third octaves, 31.5 Hz .. 12.7 kHz
+
+
+def brightness(x, fs, fn, t0, length):
+    """Energy from max(1.5 f0, 300 Hz) to 12 kHz against the energy below
+    that edge (down to 0.8 f0), in [t0, t0 + length] (dB)."""
+    f, db = spectrum(x, fs, t0, length)
     if f is None:
-        return np.nan, np.nan
-    sel = (f > fn * 0.95) & (f < fn * 1.06)          # stretch tuning reaches +40 cents
-    level = float(db[sel].max())
-    f, db = spectrum(x, fs, t_on, 0.1)
+        return np.nan
     pw = 10 ** (db / 10)
     edge = max(1.5 * fn, 300.0)                     # bass: the lowest partials together
     hi = pw[(f >= edge) & (f <= min(12000.0, 0.45 * fs))].sum()
     lo = pw[(f >= 0.8 * fn) & (f < edge)].sum()
-    bright = float(10 * np.log10((hi + 1e-30) / (lo + 1e-30)))
-    return level, bright
+    return float(10 * np.log10((hi + 1e-30) / (lo + 1e-30)))
+
+
+def partial_envelope(x, fs, f0, B, t0, length=0.1):
+    """Strongest partial per third octave (ENV_BANDS) in [t0, t0 + length]
+    (dB; nan where no partial f0 n sqrt((1 + B n^2) / (1 + B)) falls in the band)."""
+    out = np.full(len(ENV_BANDS), np.nan)
+    f, db = spectrum(x, fs, t0, length)
+    if f is None:
+        return out
+    fmax = min(13000.0, 0.45 * fs)
+    fn = stiff(f0, B, np.arange(1, int(fmax / f0) + 2))
+    fn = fn[fn < fmax]
+    mask = np.zeros(len(f), bool)
+    pad = 2 * (f[1] - f[0])
+    lo = np.searchsorted(f, fn * 0.97 - pad)
+    hi = np.searchsorted(f, fn * 1.03 + pad)
+    for a, b in zip(lo, hi):
+        mask[a:b] = True
+    for i, c in enumerate(ENV_BANDS):
+        sel = mask & (f >= c * 2 ** (-1 / 6)) & (f < c * 2 ** (1 / 6))
+        if sel.any():
+            out[i] = db[sel].max()
+    return out
+
+
+def attack_features(x, fs, midi, t_on, f0=None, B=0.0):
+    """Level of the fundamental 50-350 ms after the onset (dB), attack
+    brightness (first 100 ms, dB), then the partial envelope of the first
+    100 ms (ENV_BANDS; f0 and B locate the partials, default: equal temperament)."""
+    fn = midi_hz(midi)
+    f, db = spectrum(x, fs, t_on + 0.05, 0.3)
+    if f is None:
+        return np.full(2 + len(ENV_BANDS), np.nan)
+    sel = (f > fn * 0.95) & (f < fn * 1.06)          # stretch tuning reaches +40 cents
+    level = float(db[sel].max())
+    bright = brightness(x, fs, fn, t_on, 0.1)
+    env = partial_envelope(x, fs, f0 or fn, B, t_on)
+    return np.concatenate([[level, bright], env])
 
 
 def velocity_groups(rows):
@@ -839,8 +881,30 @@ def velocity_groups(rows):
     return {k: sorted(v) for k, v in g.items() if len({a for a, _ in v}) >= 4}
 
 
-def hammer_cost(ref, sim, w_bright):
-    """Per-key cost: shape of level and brightness over velocity (means removed)."""
+HAMMER_PRIOR = 0.02   # cost per squared log2 stiffness factor (keeps it off the bounds)
+ENV_FLOOR = 60.0      # dB below the reference's strongest partial: its noise floor
+ENV_CLIP = 15.0       # dB; one band cannot dominate
+ENV_LO = 250.0        # Hz; below, the board's low band sets the level, not the hammer
+
+
+def envelope_cost(re, se):
+    """Mean squared shape error of the partial envelopes (units of 4 dB),
+    over velocities; the median difference is removed per velocity."""
+    cs = []
+    for r, s in zip(re, se):
+        ok = ~(np.isnan(r) | np.isnan(s)) & (ENV_BANDS >= ENV_LO)
+        if ok.sum() < 2:
+            continue
+        d = s[ok] - r[ok]
+        d = d - np.median(d)
+        d = np.where(r[ok] < r[ok].max() - ENV_FLOOR, np.maximum(d, 0.0), d)
+        cs.append(np.mean((np.clip(d, -ENV_CLIP, ENV_CLIP) / 4.0) ** 2))
+    return float(np.mean(cs)) if cs else 0.0
+
+
+def hammer_cost(ref, sim, w_bright, w_env=1.0):
+    """Per-key cost: shape of level and brightness over velocity (means
+    removed) and the shape of the attack's partial envelope."""
     out = {}
     for k in ref:
         rl, rb = ref[k][:, 0], ref[k][:, 1]
@@ -851,7 +915,10 @@ def hammer_cost(ref, sim, w_bright):
             continue
         dl = (sl[ok] - sl[ok].mean()) - (rl[ok] - rl[ok].mean())
         db = (sb[ok] - sb[ok].mean()) - (rb[ok] - rb[ok].mean())
-        out[k] = float(np.mean((dl / 2.0) ** 2) + w_bright * np.mean((db / 3.0) ** 2))
+        c = np.mean((dl / 2.0) ** 2) + w_bright * np.mean((db / 3.0) ** 2)
+        if w_env:
+            c += w_env * envelope_cost(ref[k][:, 2:], sim[k][:, 2:])
+        out[k] = float(c)
     return out
 
 
@@ -863,7 +930,7 @@ def hammer_doc(base, state):
         "hammer.p": ("diff", [[k - 21, float(state[k][1])] for k in keys])})
 
 
-def render_hammers(renderer, groups, doc, gamma, workdir, tag):
+def render_hammers(renderer, groups, doc, gamma, workdir, tag, partials=None):
     inst = os.path.join(workdir, f"{tag}.json")
     with open(inst, "w") as f:
         json.dump(doc, f)
@@ -885,16 +952,18 @@ def render_hammers(renderer, groups, doc, gamma, workdir, tag):
         a = []
         for v, _ in vs:
             fs, x = load_audio(files[(k, v)])
-            a.append(attack_features(x, fs, k, find_onset(x, fs, 0.1)))
+            a.append(attack_features(x, fs, k, find_onset(x, fs, 0.1), *(partials or {}).get(k, (None, 0.0))))
             os.remove(files[(k, v)])
         feats[k] = np.array(a)
     return feats
 
 
-def fit_hammers(groups, ref, renderer, base, workdir, w_bright=0.5, sweeps=8, gamma0=1.0, verbose=True):
+def fit_hammers(groups, ref, renderer, base, workdir, w_bright=0.5, sweeps=8, gamma0=1.0, verbose=True,
+                w_env=1.0, partials=None, fit_gamma=True):
     """Lockstep pattern search: every key moves its own (log2 stiffness factor,
     exponent offset); each render evaluates one trial point for all keys at once.
-    The velocity curve is tried after each sweep."""
+    The velocity curve is tried after each sweep. A weak prior pulls the
+    stiffness factor towards 1 (stiffness and exponent partly trade off)."""
     state = {k: [0.0, 0.0] for k in groups}
     step = {k: [1.0, 0.4] for k in groups}
     p0 = {k: curve_at({"set": [[0, 2.4], [39, 2.8], [87, 3.2]]}, k - 21) for k in groups}
@@ -902,8 +971,9 @@ def fit_hammers(groups, ref, renderer, base, workdir, w_bright=0.5, sweeps=8, ga
 
     def run(st, g):
         n[0] += 1
-        sim = render_hammers(renderer, groups, hammer_doc(base, st), g, workdir, f"h{n[0]:03d}")
-        return hammer_cost(ref, sim, w_bright), sim
+        sim = render_hammers(renderer, groups, hammer_doc(base, st), g, workdir, f"h{n[0]:03d}", partials)
+        c = hammer_cost(ref, sim, w_bright, w_env)
+        return {k: c[k] + HAMMER_PRIOR * st[k][0] ** 2 for k in c}, sim
 
     cost, sim = run(state, gamma)
     if verbose:
@@ -928,7 +998,7 @@ def fit_hammers(groups, ref, renderer, base, workdir, w_bright=0.5, sweeps=8, ga
             if k not in moved:
                 step[k] = [step[k][0] / 2, step[k][1] / 2]
         best_g = None
-        for g in (gamma * 0.85, gamma / 0.85):
+        for g in ((gamma * 0.85, gamma / 0.85) if fit_gamma else ()):
             g = float(np.clip(g, 0.3, 3.0))
             c, s_ = run(state, g)
             if sum(c.values()) < sum(cost.values()) - 1e-9 and (best_g is None or sum(c.values()) < best_g[1]):
@@ -942,6 +1012,16 @@ def fit_hammers(groups, ref, renderer, base, workdir, w_bright=0.5, sweeps=8, ga
 
 
 def print_hammer_table(groups, ref, sim, state):
+    print(f"\n{'key':>4}   attack's partial envelope, render - reference (dB, median removed, mean over velocities)")
+    print("  Hz   " + " ".join(f"{c:5.0f}" if c < 1000 else f"{c / 1000:4.1f}k" for c in ENV_BANDS))
+    for k, vs in groups.items():
+        d = sim[k][:, 2:] - ref[k][:, 2:]
+        d = d - np.nanmedian(d, axis=1, keepdims=True)
+        m = np.array([np.nanmean(c) if np.isfinite(c).any() else np.nan for c in d.T])
+        print(f"{k:4d}   " + " ".join("     " if np.isnan(v) else f"{v:+5.0f}" for v in m))
+    print(f"{'key':>4}   attack brightness, dB (reference / render; includes microphone and radiation colour)")
+    for k, vs in groups.items():
+        print(f"{k:4d}   " + " ".join(f"{a:+5.1f}/{b:+5.1f}" for a, b in zip(ref[k][:, 1], sim[k][:, 1])))
     print(f"\n{'key':>4} {'stiff x':>7} {'p +':>5}   level over velocity, dB from the mean (reference / render)")
     for k, vs in groups.items():
         rl, sl = ref[k][:, 0], sim[k][:, 0]
@@ -1314,6 +1394,20 @@ def cmd_hammers(args):
     groups = velocity_groups(rows)
     if not groups:
         sys.exit("no key is played at 4 or more velocities in these rows")
+    base = {}
+    if args.instrument:
+        with open(args.instrument) as f:
+            base = json.load(f)
+    renderer = find_renderer(args.renderer)
+    work = os.path.abspath(args.workdir or tempfile.mkdtemp(prefix="aether-hammers-"))
+    os.makedirs(work, exist_ok=True)
+    # partial frequencies of the model (fitted to the reference before)
+    inst, dump = os.path.join(work, "base.json"), os.path.join(work, "dump.json")
+    with open(inst, "w") as f:
+        json.dump(base, f)
+    subprocess.run([renderer, "--instrument", inst, "--dump-json", dump], check=True, capture_output=True)
+    with open(dump) as f:
+        partials = {e["midi"]: (e["f0"], e["B"]) for e in json.load(f)["keys"] if e["midi"] in groups}
     cache, ref = {}, {}
     for k, vs in groups.items():
         a = []
@@ -1322,18 +1416,14 @@ def cmd_hammers(args):
             if r["file"] not in cache:
                 cache = {r["file"]: load_audio(r["file"])}
             fs, x = cache[r["file"]]
-            a.append(attack_features(x, fs, k, find_onset(x, fs, r["start"], r.get("tight", False))))
+            a.append(attack_features(x, fs, k, find_onset(x, fs, r["start"], r.get("tight", False)), *partials[k]))
         ref[k] = np.array(a)
     print(f"{len(groups)} keys: " + ", ".join(f"{k} ({len(v)} velocities)" for k, v in groups.items()))
-    base = {}
-    if args.instrument:
-        with open(args.instrument) as f:
-            base = json.load(f)
-    work = os.path.abspath(args.workdir or tempfile.mkdtemp(prefix="aether-hammers-"))
-    os.makedirs(work, exist_ok=True)
     try:
-        state, gamma, cost, sim = fit_hammers(groups, ref, find_renderer(args.renderer), base, work,
-                                              args.bright_weight, args.sweeps, args.vel_curve)
+        state, gamma, cost, sim = fit_hammers(groups, ref, renderer, base, work,
+                                              args.bright_weight, args.sweeps, args.vel_curve,
+                                              w_env=args.env_weight, partials=partials,
+                                              fit_gamma=not args.keep_vel_curve)
         print_hammer_table(groups, ref, sim, state)
         doc = hammer_doc(base, state)
         doc.setdefault("name", "Fitted to " + os.path.basename(args.manifest))
@@ -1555,7 +1645,10 @@ def main():
     p.add_argument("--instrument", help="start from this override (normally the result of fit)")
     p.add_argument("--sweeps", type=int, default=8)
     p.add_argument("--vel-curve", type=float, default=1.0, help="start value of the vel_curve parameter")
+    p.add_argument("--keep-vel-curve", action="store_true", help="hold vel_curve at --vel-curve")
     p.add_argument("--bright-weight", type=float, default=0.5, help="weight of brightness against level")
+    p.add_argument("--env-weight", type=float, default=0.5,
+                   help="weight of the attack's partial envelope (0: shapes over velocity only)")
     p.add_argument("--workdir", help="keep intermediate files here")
     p.set_defaults(fn=cmd_hammers)
     p = sub.add_parser("decay", help="fit the two-stage decay of the fundamental to held notes")

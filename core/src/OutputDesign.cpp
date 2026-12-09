@@ -97,6 +97,13 @@ double micGain(const MicDef& m, V3 towardSource) {
 // Energy response of a pattern in a diffuse field (omni = 1).
 double diffuseFactor(double p) { return (1 - p) * (1 - p) + p * p / 3.0; }
 
+// Magnitude of the high band's target envelope at f.
+double radEnvelope(const CaseSpec& cs, double f) {
+    const double hp = f / std::sqrt(f * f + cs.radHpHz * cs.radHpHz);
+    const double lp = 1.0 / std::sqrt(1.0 + std::pow(f / cs.radLpHz, 2.0 * cs.radLpOrder));
+    return hp * lp;
+}
+
 void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& out) {
     const int Ns = p.quality == Quality::Eco ? 32 : (p.quality == Quality::High ? 64 : 48);
     out.numSections = Ns;
@@ -119,11 +126,11 @@ void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& o
             const double si = rng.uniform() < 0.5 ? -1.0 : 1.0;
             const double so = rng.uniform() < 0.5 ? -1.0 : 1.0;
             out.bankIn[j][z] = float(si * w * (0.6 + 0.4 * rng.uniform()));
-            out.bankOut[j][z] = float(so * w * (0.6 + 0.4 * rng.uniform()));
+            out.bankOut[j][z] = float(so * w * (0.6 + 0.4 * rng.uniform()) * radEnvelope(cs, f));
         }
     }
-    // Normalise each zone's own response to the target envelope: the radiated
-    // high band follows a 250 Hz high-pass and 7 kHz low-pass on average.
+    // Each section is weighted with the target envelope at its frequency;
+    // normalise each zone's own response to the envelope's energy.
     for (int z = 0; z < kNumZones; ++z) {
         double eH = 0, eT = 0;
         for (int g = 0; g < 400; ++g) {
@@ -135,10 +142,8 @@ void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& o
                                                 (1.0 + double(out.bankA1[j]) * zi + double(out.bankA2[j]) * zi * zi);
                 H += double(out.bankIn[j][z]) * out.bankOut[j][z] * hj;
             }
-            const double hp = f / std::sqrt(f * f + 250.0 * 250.0);
-            const double lp = 7000.0 / std::sqrt(f * f + 7000.0 * 7000.0);
             eH += std::norm(H);
-            eT += hp * hp * lp * lp;
+            eT += radEnvelope(cs, f) * radEnvelope(cs, f);
         }
         const double s = std::sqrt(eT / std::max(eH, 1e-30));
         for (int j = 0; j < Ns; ++j) out.bankOut[j][z] = float(out.bankOut[j][z] * s);
@@ -287,7 +292,7 @@ void designOutput(const InstrumentDesc& d, const OutputDesignParams& p, OutputCo
     out.micL[0] = 1.0f;
     out.micR[1] = 1.0f;
 
-    const double lpDiffract = 1000.0, lpLidTrans = 600.0, lpLidRefl = 6000.0, lpFloor = 4000.0;
+    const double lpDiffract = 1000.0, lpLidTrans = 400.0, lpLidRefl = 6000.0, lpFloor = 1500.0;
     struct Raw { int src; double dist, gain, lpHz; };
     std::vector<Raw> raw[kMaxMics];
     double minDirect = 1e9;
@@ -311,7 +316,7 @@ void designOutput(const InstrumentDesc& d, const OutputDesignParams& p, OutputCo
                         gain *= 0.3;
                         lp = lpDiffract;
                     } else if (g.hitsLid(S, mic.pos)) {
-                        gain *= 0.25;
+                        gain *= 0.5;   // a closed lid passes the low band, not the treble
                         lp = lpLidTrans;
                     }
                 }

@@ -91,6 +91,7 @@ struct KeyCoeffs {
     float hYR = 0;                    // own horizontal admittance
     float hHammer = 0;                // share of the hammer force
     float hDH = 1;                    // waveguide junction: 1 / (1 + hYR sumZ)
+    float knock = 0;                  // share of the hammer force fed to the board (KeySpec::boardKnock)
     WaveguideString wgH[kMaxStringsPerKey];   // delay and fractional delay; loss and Z as wg
     ModalString modalH[kMaxStringsPerKey];
 };

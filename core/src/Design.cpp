@@ -590,6 +590,7 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
         kc.hHammer = kc.hOn ? float(hh) : 0.0f;
         kc.hYR = (kc.hOn && !p.rigidBridge) ? float(1.0 / (std::max(ks.hBridgeRatio, 0.1) * ks.bridgeImpedance)) : 0.0f;
         kc.hDH = float(1.0 / (1.0 + double(kc.hYR) * sumZ));
+        kc.knock = p.rigidBridge ? 0.0f : float(std::max(0.0, ks.boardKnock));
 
         // Rear duplex segment (same tension and mass per length as the string).
         kc.duplex = DuplexCoeffs{};
@@ -664,7 +665,8 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
         // from the zones in proportion to its shape energy there.
         const bool oddA = md.a & 1, oddB = md.bb & 1;
         const double eff = (oddA && oddB) ? 1.0 : ((oddA || oddB) ? 0.3 : 0.1);
-        const double rad = eff / double(md.a * md.bb);
+        // (normalised to the reference mass: modalMass sets the coupling, not the level)
+        const double rad = eff / double(md.a * md.bb) * (b.modalMass / kRefModalMass);
         for (int z = 0; z < kNumZones; ++z)
             bc.lowW[i][z] = float(e2 > 0 ? rad * double(bc.phi[i][z]) * bc.phi[i][z] / e2 : 0.0);
     }
@@ -685,6 +687,8 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
     op.roomSize = p.roomSize;
     op.reverbTime = p.reverbTime;
     designOutput(d, op, out.out);
+    // the case is driven by the board velocity: same normalisation as the low band
+    out.out.caseFromBoard *= float(b.modalMass / kRefModalMass);
 }
 
 } // namespace aether
