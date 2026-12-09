@@ -23,6 +23,8 @@ constexpr int kPathsPerSource   = 3;    // direct (or diffracted), lid reflectio
 constexpr int kMaxPathsPerMic   = kNumSources * kPathsPerSource;
 constexpr int kMaxBankSections  = 96;   // soundboard radiation resonator bank
 constexpr int kNumCaseModes     = 6;    // rim / frame resonances
+constexpr int kNumEqBands       = 9;    // radiation EQ: octave bands 31.25 Hz .. 8 kHz
+constexpr int kMaxEqSections    = kNumEqBands + 2; // plus a 4th-order high-pass
 constexpr int kNumErTaps        = 5;    // first-order wall images (floor handled per path)
 constexpr int kMaxFdnLines      = 16;
 

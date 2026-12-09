@@ -28,6 +28,9 @@ Subcommands
             a config may tune instrument file fields of the case and board
             sections ("case.radLpHz", "board.modalMass"), set on top of
             --instrument for every render
+  eq        fit the instrument file's radiation EQ (case.eqDb, octave
+            peaking filters 31.25 Hz .. 8 kHz, and case.eqHpHz, a 4th-order
+            high-pass) to the long-term spectrum of one or more windows
   selftest  render a synthetic reference with known parameters, tune back
             (--quick: a render compared with itself must cost 0)
 
@@ -49,7 +52,7 @@ from math import gcd
 
 import numpy as np
 from scipy.io import wavfile
-from scipy.optimize import minimize
+from scipy.optimize import least_squares, minimize
 from scipy.signal import butter, resample_poly, sosfilt
 
 FS = 48000
@@ -505,6 +508,131 @@ class Session:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+# ---- radiation EQ ----------------------------------------------------------
+# Mirrors designEq() in core/src/OutputDesign.cpp.
+
+EQ_HZ = 31.25 * 2.0 ** np.arange(9)
+EQ_Q = 1.0 / (2.0 * np.sinh(np.log(2.0) / 2.0))
+ENGINE_FS = 48000.0
+BAND_F = np.arange(BANDS.shape[1]) * FS / NFFT
+
+
+def eq_power(gains, hp_hz, f=BAND_F, fs=ENGINE_FS):
+    """|H(f)|^2 of the radiation EQ."""
+    zi = np.exp(-2j * np.pi * f / fs)
+    H = np.ones(len(f), complex)
+
+    def sec(b, a):
+        return (b[0] + b[1] * zi + b[2] * zi * zi) / (a[0] + a[1] * zi + a[2] * zi * zi)
+
+    for g, fc in zip(gains, EQ_HZ):
+        g = float(np.clip(g, -24.0, 24.0))
+        if abs(g) < 1e-3 or fc >= 0.45 * fs:
+            continue
+        A, w = 10 ** (g / 40), 2 * np.pi * fc / fs
+        al, c = np.sin(w) / (2 * EQ_Q), np.cos(w)
+        H *= sec((1 + al * A, -2 * c, 1 - al * A), (1 + al / A, -2 * c, 1 - al / A))
+    if hp_hz > 0:
+        w = 2 * np.pi * min(hp_hz, 0.45 * fs) / fs
+        c = np.cos(w)
+        for q in (0.54119610014619698, 1.3065629648763766):
+            al = np.sin(w) / (2 * q)
+            H *= sec(((1 + c) / 2, -(1 + c), (1 + c) / 2), (1 + al, -2 * c, 1 - al))
+    return np.abs(H) ** 2
+
+
+def eq_band_db(gains, hp_hz):
+    """Power gain of the EQ per third-octave band (dB, flat spectrum inside a band)."""
+    return 10 * np.log10(BANDS @ eq_power(gains, hp_hz) / BANDS.sum(axis=1))
+
+
+def fit_eq(diffs, ref_ltas, g0, hp0, fit_hp, reg):
+    """Gains (and high-pass corner) that flatten the LTAS differences.
+    diffs: per window, simulation minus reference per band (NaN = no data),
+    measured with the EQ (g0, hp0) in place. The EQ is linear and sits on the
+    output, so another EQ changes each band by the difference of the two
+    band gains. Each window counts equally; a weak prior keeps the gains near
+    0 dB, and the reference's power-weighted mean gain is held at 0 dB so the
+    output level stays."""
+    E0 = eq_band_db(g0, hp0)
+    pw = np.nan_to_num(10 ** (ref_ltas / 10))
+    pw /= pw.sum()
+
+    def resid(x):
+        g, hp = x[:9], (x[9] if fit_hp else hp0)
+        dE = eq_band_db(g, hp) - E0
+        r = []
+        for d in diffs:
+            ok = ~np.isnan(d)
+            e = d[ok] + dE[ok]
+            r.append((e - e.mean()) / np.sqrt(ok.sum()))
+        E = eq_band_db(g, hp)
+        r.append([3.0 * 10 * np.log10(np.sum(pw * 10 ** (E / 10)))])
+        r.append(reg * np.asarray(g) / 6.0)
+        return np.concatenate(r)
+
+    x0 = list(g0) + ([hp0 if hp0 > 0 else 40.0] if fit_hp else [])
+    lo = [-15.0] * 9 + ([20.0] if fit_hp else [])
+    hi = [15.0] * 9 + ([150.0] if fit_hp else [])
+    x0 = np.clip(x0, lo, hi)
+    res = least_squares(resid, x0, bounds=(lo, hi), diff_step=1e-3)
+    return list(res.x[:9]), (float(res.x[9]) if fit_hp else hp0)
+
+
+def cmd_eq(args):
+    params = parse_params(args.param)
+    doc = instrument_doc({})
+    case = doc.get("case", {})
+    g = list(case.get("eqDb", [0.0] * 9))
+    hp = float(case.get("eqHpHz", 0.0))
+    windows = args.window or [f"{args.start or 0.0}:{args.end}"]
+    sessions = []
+    try:
+        hist = []
+        for it in range(args.iterations + 1):
+            fields = {"case.eqDb": [round(v, 3) for v in g]}
+            if hp > 0:
+                fields["case.eqHpHz"] = round(hp, 2)
+            p = dict(params, **fields)
+            diffs, ltas_terms, refs = [], [], []
+            for i, w in enumerate(windows):
+                a, b = (float(v) for v in w.split(":"))
+                if it == 0:
+                    ns = argparse.Namespace(**vars(args))
+                    ns.start, ns.end = a, b
+                    print(f"-- window {a:.1f}-{b:.1f} s")
+                    sessions.append(Session(ns, p))
+                    Fs = sessions[i].Fs0
+                else:
+                    _, Fs = sessions[i].evaluate(p, {})
+                terms, _, Sr, Ss = compare(sessions[i].Fr, Fs, {})
+                diffs.append(Ss["ltas"] - Sr["ltas"])
+                refs.append(Sr["ltas"])
+                ltas_terms.append(terms["ltas"])
+            hist.append((list(g), hp, ltas_terms))
+            print(f"\niteration {it}: eqDb [{', '.join(f'{v:+.1f}' for v in g)}], eqHpHz {hp:.1f}")
+            print("  bands " + " ".join(f"{f:6.0f}" for f in THIRD_OCT))
+            for w, d, t in zip(windows, diffs, ltas_terms):
+                dd = d - np.nanmean(d)
+                print(f"  {w:>13s} " + " ".join("    --" if np.isnan(v) else f"{v:+6.1f}" for v in dd) + f"   ltas {t:.3f}")
+            if it == args.iterations:
+                break
+            ref = np.nanmean(np.vstack(refs), axis=0)
+            g, hp = fit_eq(diffs, ref, g, hp, args.hp or hp > 0, args.reg)
+        best = min(range(len(hist)), key=lambda i: np.mean(hist[i][2]))
+        g, hp, terms = hist[best]
+        print(f"\nbest: iteration {best}, ltas {', '.join(f'{t:.3f}' for t in terms)}")
+        print(f"  eqDb [{', '.join(f'{v:+.2f}' for v in g)}], eqHpHz {hp:.1f}")
+        if args.instrument_out:
+            out = instrument_doc({"case.eqDb": [round(v, 2) for v in g], **({"case.eqHpHz": round(hp, 1)} if hp > 0 else {})})
+            with open(args.instrument_out, "w") as f:
+                json.dump(out, f, indent=1)
+            print(f"wrote {args.instrument_out}")
+    finally:
+        for s_ in sessions:
+            s_.close()
+
+
 # ---- subcommands -----------------------------------------------------------
 
 def cmd_render(args):
@@ -731,6 +859,17 @@ def main():
     p.add_argument("--out", help="JSON with the best parameters")
     p.add_argument("--instrument-out", help="instrument override file with the best case/board fields")
     p.set_defaults(fn=cmd_tune)
+
+    p = sub.add_parser("eq", help="fit the radiation EQ (case.eqDb, case.eqHpHz) to the long-term spectrum")
+    common(p)
+    p.add_argument("--window", action="append",
+                   help="START:END in MIDI seconds (repeatable; default --start:--end); each window counts equally")
+    p.add_argument("--param", action="append", help="symbol=value (repeatable)")
+    p.add_argument("--hp", action="store_true", help="also fit the high-pass corner case.eqHpHz")
+    p.add_argument("--iterations", type=int, default=2, help="fit-and-render rounds (default 2)")
+    p.add_argument("--reg", type=float, default=0.3, help="weight of the prior that keeps gains near 0 dB")
+    p.add_argument("--instrument-out", help="instrument override file with the fitted EQ")
+    p.set_defaults(fn=cmd_eq)
 
     p = sub.add_parser("selftest", help="tune back known parameters from a synthetic reference")
     p.add_argument("--workdir")

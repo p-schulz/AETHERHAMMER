@@ -34,6 +34,7 @@ void OutputStage::reset() {
     std::memset(bassLp_, 0, sizeof bassLp_);
     std::memset(bassHp_, 0, sizeof bassHp_);
     std::memset(bassHp2_, 0, sizeof bassHp2_);
+    std::memset(eqS_, 0, sizeof eqS_);
     for (auto& v : src_) std::fill(v.begin(), v.end(), 0.0f);
     std::fill(room_.begin(), room_.end(), 0.0f);
     for (auto& v : fdn_) std::fill(v.begin(), v.end(), 0.0f);
@@ -60,6 +61,7 @@ void OutputStage::setCoeffs(const OutputCoeffs& c, bool crossfade) {
         std::memset(by1_, 0, sizeof by1_);
         std::memset(by2_, 0, sizeof by2_);
     }
+    if (c.eqN != cur_.eqN) std::memset(eqS_, 0, sizeof eqS_);
     cur_ = c;
 }
 
@@ -205,8 +207,17 @@ void OutputStage::process(int n, const float (*lowZ)[kMaxSubBlock], const float 
             --fade_;
         }
         const float mid = 0.5f * (L + R), side = 0.5f * (L - R) * width;
-        outL[s] = mid + side;
-        outR[s] = mid - side;
+        double ch[2] = {mid + side, mid - side};
+        for (int e = 0; e < c.eqN; ++e) // transposed direct form II
+            for (int k = 0; k < 2; ++k) {
+                double* st = eqS_[k][e];
+                const double x = ch[k], y = c.eqB[e][0] * x + st[0];
+                st[0] = c.eqB[e][1] * x - c.eqA[e][0] * y + st[1];
+                st[1] = c.eqB[e][2] * x - c.eqA[e][1] * y;
+                ch[k] = y;
+            }
+        outL[s] = float(ch[0]);
+        outR[s] = float(ch[1]);
         ++wpos_; // free-running; every line length is a power of two
     }
 }

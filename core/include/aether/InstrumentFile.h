@@ -29,7 +29,8 @@
 // hammer.forceAt1mm, hammer.p, hammer.eps, hammer.tau0, B.
 // Board fields: firstModeHz, aspect, stiffRatio, torsionRatio, lossFactor,
 // modalMass. Case fields: caseFromBoard, highBandLoHz, highBandHiHz,
-// radHpHz, radLpHz, radLpOrder, bassGain, caseModeHz[6], caseModeQ[6].
+// radHpHz, radLpHz, radLpOrder, bassGain, caseModeHz[6], caseModeQ[6],
+// eqDb[9] (dB, may be negative), eqHpHz.
 #include <string>
 
 #include "aether/Instrument.h"
