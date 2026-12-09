@@ -1,0 +1,117 @@
+name: release
+
+# Builds the LV2 and VST3 plugins for x86_64 and aarch64 and publishes them as
+# a GitHub release. Push a tag (git tag v0.1.0 && git push origin v0.1.0), or
+# run the workflow by hand for an existing tag.
+#
+# The builds run in Debian 12 (glibc 2.36, GCC 12) with libstdc++ and libgcc
+# linked statically, so the plugins need nothing but glibc >= 2.36: Debian 12,
+# Raspberry Pi OS (bookworm), Ubuntu 23.04 and newer. Built on the runner's
+# Ubuntu 24.04 they would need glibc 2.38 and GCC 13's libstdc++.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish (for example v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            packages: g++
+            cmake_args: ''
+          - arch: aarch64
+            packages: g++ g++-aarch64-linux-gnu qemu-user
+            # Cortex-A72 (uConsole CM4, Raspberry Pi 4) also runs on newer
+            # Armv8 cores such as the CM5's Cortex-A76.
+            cmake_args: -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake -DAETHER_CPU=cortex-a72
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build zip binutils ${{ matrix.packages }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DAETHER_BUILD_PLUGIN=ON -DAETHER_BUILD_TESTS=OFF -DAETHER_BUILD_TOOLS=OFF
+          "-DAETHER_PLUGIN_TARGETS=vst3;lv2"
+          "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
+          "-DCMAKE_MODULE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
+          ${{ matrix.cmake_args }}
+      - name: Build
+        run: cmake --build build
+      - name: Check runtime dependencies
+        run: |
+          set -euo pipefail
+          for f in build/bin/aetherhammer.lv2/*.so build/bin/aetherhammer.vst3/Contents/*/*.so; do
+            needed=$(readelf -d "$f" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+            glibc=$(readelf -W --dyn-syms "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "$f: needs $needed($glibc)"
+            if grep -qE 'libstdc\+\+|libgcc_s' <<< "$needed"; then
+              echo "::error::$f links libstdc++ or libgcc_s dynamically"
+              exit 1
+            fi
+          done
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cp LICENSE build/bin/
+          cd build/bin
+          zip -r "../../dist/aetherhammer-$TAG-linux-${{ matrix.arch }}-lv2.zip" aetherhammer.lv2 LICENSE
+          zip -r "../../dist/aetherhammer-$TAG-linux-${{ matrix.arch }}-vst3.zip" aetherhammer.vst3 LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aetherhammer-${{ matrix.arch }}
+          path: dist/*.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          Linux builds of the LV2 and VST3 plugins.
+
+          | File | For |
+          | --- | --- |
+          | `*-linux-x86_64-*.zip` | 64-bit PCs |
+          | `*-linux-aarch64-*.zip` | 64-bit Arm: uConsole, Raspberry Pi 4/5 (tuned for Cortex-A72) |
+
+          Requires glibc 2.36 or newer (Debian 12, Raspberry Pi OS bookworm, Ubuntu 23.04 and newer). Unzip LV2 into `~/.lv2/` and VST3 into `~/.vst3/`. Quality ceiling, engine layout and an optional instrument file are set per device in `~/.config/aetherhammer/device.conf` (see the README).
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "AETHERHAMMER $TAG" --notes-file notes.md --generate-notes
+          fi

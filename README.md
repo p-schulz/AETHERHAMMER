@@ -43,6 +43,12 @@ Programs:
 
 Lid, microphone and room parameters trigger a redesign of the output chain only (5–8 ms; up to about 25 ms for a 6 s reverb). The audio thread crossfades to the new chain over 60 ms.
 
+## Download
+
+[Releases](https://github.com/p-schulz/AETHERHAMMER/releases) carry the LV2 and VST3 plugins for Linux x86_64 and aarch64 (uConsole, Raspberry Pi 4/5; tuned for Cortex-A72). Unzip LV2 into `~/.lv2/` and VST3 into `~/.vst3/`. They need glibc 2.36 or newer (Debian 12, Raspberry Pi OS bookworm, Ubuntu 23.04 and newer); libstdc++ is linked in.
+
+The `release` workflow builds them in Debian 12 when a tag `v*` is pushed (`git tag v0.1.0 && git push origin v0.1.0`), or by hand for an existing tag. Built on Ubuntu 24.04, as in CI, the plugins would need glibc 2.38 and GCC 13's libstdc++, which Raspberry Pi OS does not have.
+
 ## Build
 
 Requirements: CMake ≥ 3.22, Ninja, GCC 12+ (C++20). The core has no dependencies.
