@@ -29,6 +29,10 @@ jobs:
         run: python3 tools/python/refcompare.py --renderer ./build/plugin/tools/render/aether-render selftest --quick
       - name: Instrument measurement round trip
         run: python3 tools/python/measure.py --renderer ./build/plugin/tools/render/aether-render selftest --step 6
+      - name: Calibration MIDI is up to date
+        run: |
+          python3 tools/python/calibration_midi.py --out-dir /tmp/cal
+          for f in calibration.mid calibration_manifest.csv calibration_sections.json; do cmp /tmp/cal/$f calibration/$f; done
 
   uconsole:
     runs-on: ubuntu-24.04

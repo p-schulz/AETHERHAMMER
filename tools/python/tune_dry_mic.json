@@ -1,0 +1,10 @@
+{
+  "_comment": "Dry stage 1: microphone distance and board level against a dry recording (room off). mic_preset 1 = AB close; try 0 (player) or 2 (ORTF) if the LTAS stays tilted. Window: the music section of calibration.mid.",
+  "params": {
+    "mic_distance": [0.3, 4.0, 1.0],
+    "board_level":  [0.5, 2.0, 1.0]
+  },
+  "fixed": {"room_on": 0, "mic_preset": 1, "lid": 2},
+  "weights": {"ltas": 1.0, "spectro": 1.0, "free_decay": 0.5, "brightness": 0.3, "vel_slope": 0.0, "decay": 0.0},
+  "maxfev": 40
+}

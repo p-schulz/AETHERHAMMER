@@ -199,16 +199,26 @@ def align(ref, sim, max_lag_s):
     return fine * 48 / FS, quality
 
 
-def features(x, notes, onsets, gaps, t0, t1):
-    """Features of a signal x whose time 0 is MIDI time 0, inside [t0, t1)."""
+def features(x, notes, onsets, gaps, t0, t1, match=None):
+    """Features of a signal x whose time 0 is MIDI time 0, inside [t0, t1).
+    match: the reference's features; free decays then use the reference's fit
+    lengths, which stop 10 dB above its noise floor."""
     P = stft_power(x)
-    fr = lambda t: int(round(t * FS / HOP))
+    fr = lambda t: max(0, int(round((t * FS - NFFT / 2) / HOP)))   # frame centred at t
     f_bin = np.arange(P.shape[1]) * FS / NFFT
     a, b = max(0, fr(t0)), min(P.shape[0], fr(t1))
     B = P[a:b] @ BANDS.T
     F = {"level": 10 * np.log10(B.sum(axis=1).mean() + 1e-30)}
-    ltas = 10 * np.log10(B.mean(axis=0) + 1e-30)
-    F["ltas"] = ltas - ltas.mean()
+    # noise floor per band (quietest frames) removed, so that a recording's
+    # hiss does not read as treble energy in quiet passages
+    # Bands less than 3 dB above that floor hold no measurable signal; the
+    # reference's choice is used for the simulation too.
+    Bm = B.mean(axis=0)
+    nb = np.percentile(B, 2, axis=0)
+    ltas = 10 * np.log10(np.maximum(Bm - nb, 0.01 * Bm) + 1e-30)
+    F["ltas_ok"] = match["ltas_ok"] if match is not None else Bm > 2.0 * nb + 1e-30
+    ltas[~F["ltas_ok"]] = np.nan
+    F["ltas"] = ltas - np.nanmean(ltas)
     F["bands_db"] = 10 * np.log10(B + 1e-20)
 
     att = []
@@ -219,16 +229,22 @@ def features(x, notes, onsets, gaps, t0, t1):
         near = onsets[(onsets > t - 0.04) & (onsets < t + 0.12)]
         if len(near) != 1:
             continue
-        pre = P[fr(t - 0.08):fr(t - 0.02)].mean(axis=0)
-        post = P[fr(t):fr(t + 0.10)].mean(axis=0)
+        # frames are 85 ms long: "pre" frames end before t, "post" frames start after it
+        pre = P[fr(t - 0.15):fr(t - 0.05)].mean(axis=0)
+        post = P[fr(t + 0.045):fr(t + 0.145)].mean(axis=0)
         d = np.maximum(0.0, post - pre)
         f0 = midi_hz(n["pitch"])
         sel = f_bin >= 0.8 * f0
         e = d[sel].sum()
-        if e <= 0:
+        # an attack less than 6 dB above what was there before (a noise
+        # floor, a ringing tail) gives no usable level or brightness
+        ok = match["att_ok"].get(t, False) if match is not None else e > 3.0 * pre[sel].sum()
+        F.setdefault("att_ok", {})[t] = bool(ok)
+        if e <= 0 or not ok:
             continue
         att.append((n["pitch"], n["vel"], 10 * np.log10(e), (d[sel] * f_bin[sel]).sum() / e / f0))
     F["attacks"] = np.array(att).reshape(-1, 4)
+    F.setdefault("att_ok", {})
 
     dec = []
     for n in notes:
@@ -258,13 +274,20 @@ def features(x, notes, onsets, gaps, t0, t1):
             dec.append((n["pitch"], slope))
     F["decays"] = np.array(dec).reshape(-1, 2)
 
-    fd = []
+    fd, F["free_n"] = [], {}
+    floor = 10 * np.log10(np.percentile(B.sum(axis=1), 2) + 1e-30)
     for g in gaps:
         if not (t0 <= g < t1 - 0.5):
             continue
         env = 10 * np.log10(B[max(0, fr(g + 0.05) - a):max(0, fr(g + 0.45) - a)].sum(axis=1) + 1e-30)
-        if len(env) > 20:
-            fd.append(-np.polyfit(np.arange(len(env)) * HOP / FS, env, 1)[0])
+        if match is not None:
+            n = match["free_n"].get(g, 0)
+        else:
+            low = np.nonzero(env < floor + 10)[0]
+            n = int(low[0]) if len(low) else len(env)
+        F["free_n"][g] = n
+        if n >= 10 and len(env) >= n:
+            fd.append(-np.polyfit(np.arange(n) * HOP / FS, env[:n], 1)[0])
     F["free_decays"] = np.array(fd)
     return F
 
@@ -292,6 +315,8 @@ def compare(Fr, Fs, weights):
     terms, rows = {}, []
     w = lambda k: weights.get(k, 1.0)
     d = Ss["ltas"] - Sr["ltas"]
+    d = d[~np.isnan(d)]
+    d -= d.mean()
     terms["ltas"] = w("ltas") * np.sqrt(np.mean(d * d)) / SCALE["ltas"]
     # frame-by-frame band distance after removing the overall level offset
     br, bs = Fr["bands_db"], Fs["bands_db"]
@@ -320,10 +345,11 @@ def print_report(terms, rows, Sr, Ss, Fr, Fs):
     print(f"level: reference {Fr['level']:+.1f} dB, simulation {Fs['level']:+.1f} dB "
           f"(offset removed for all spectral features)")
     print(f"material: reference {Sr['counts']}, simulation {Ss['counts']}")
-    print("\nthird-octave LTAS, simulation minus reference (dB, mean removed):")
+    print("\nthird-octave LTAS, simulation minus reference (dB, mean removed; -- = below the reference's noise):")
     d = Ss["ltas"] - Sr["ltas"]
+    d -= np.nanmean(d)
     print("  " + "  ".join(f"{f:>5.0f}" for f in THIRD_OCT))
-    print("  " + "  ".join(f"{v:>+5.1f}" for v in d))
+    print("  " + "  ".join("   --" if np.isnan(v) else f"{v:>+5.1f}" for v in d))
     print(f"\n{'feature':28s} {'reference':>10s} {'simulation':>10s} {'diff':>8s}")
     for k, a, b, df in rows:
         unit = "dB/10vel" if k.startswith("vel_slope") else ""
@@ -347,8 +373,14 @@ def find_renderer(explicit):
     return shutil.which("aether-render") or sys.exit("aether-render not found; build it or pass --renderer")
 
 
+INSTRUMENT = None   # instrument override file for every render (--instrument)
+
+
 def render(renderer, midi, out_wav, params, seconds=None, events_out=None):
-    cmd = [renderer, "--midi", midi, "--out", out_wav]
+    src = "--score" if midi.endswith(".txt") else "--midi"
+    cmd = [renderer, src, midi, "--out", out_wav]
+    if INSTRUMENT:
+        cmd += ["--instrument", INSTRUMENT]
     for k, v in params.items():
         cmd += ["--param", f"{k}={v:.6g}"]
     if seconds:
@@ -358,6 +390,34 @@ def render(renderer, midi, out_wav, params, seconds=None, events_out=None):
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         sys.exit(f"aether-render failed: {r.stderr.strip()}")
+
+
+PREROLL = 3.0   # s of score kept before a trimmed window
+
+
+def trim_events(events, cut):
+    """Events from `cut` on, shifted to start at 0. Controllers keep their last
+    value and keys held across the cut are held silently, so the window starts
+    with the right pedal and damper state."""
+    cc, held, out = {}, {}, []
+    for t, typ, a, b in events:
+        if t >= cut:
+            out.append((t - cut, typ, a, b))
+        elif typ == "cc":
+            cc[a] = b
+        elif typ in ("on", "silent"):
+            held[a] = True
+        elif typ == "off":
+            held.pop(a, None)
+    head = [(0.0, "cc", a, b) for a, b in sorted(cc.items())]
+    head += [(0.0, "silent", a, 0) for a in sorted(held)]
+    return head + out
+
+
+def write_events(path, events):
+    with open(path, "w") as f:
+        for t, typ, a, b in events:
+            f.write(f"{t:.6f} {typ} {a} {b}\n")
 
 
 def parse_params(items):
@@ -377,15 +437,25 @@ class Session:
         self.midi = args.midi
         ev_path = os.path.join(self.tmp, "events.txt")
         sim0 = os.path.join(self.tmp, "init.wav")
+        # A window that starts late renders only from PREROLL before it: the
+        # score is trimmed (pedals and held keys carried over) and every time
+        # below counts from the cut.
+        self.cut = max(0.0, (args.start or 0.0) - PREROLL)
+        if self.cut > 0:
+            render(self.renderer, self.midi, sim0, init_params, events_out=ev_path, seconds=0.05)
+            self.midi = os.path.join(self.tmp, "window.txt")
+            write_events(self.midi, trim_events(read_events(ev_path), self.cut))
+            print(f"window: rendering MIDI time {self.cut:.1f} s on ({PREROLL:.0f} s before --start)")
         render(self.renderer, self.midi, sim0, init_params, events_out=ev_path,
-               seconds=args.end + 0.5 if args.end else None)
+               seconds=args.end - self.cut + 0.5 if args.end else None)
         self.events = read_events(ev_path)
         self.notes, self.onsets, self.gaps = notes_and_gaps(self.events)
         end_midi = max(e[0] for e in self.events)
-        self.t0 = args.start or 0.0
-        self.t1 = args.end or end_midi + 2.0
+        self.t0 = (args.start or 0.0) - self.cut
+        self.t1 = args.end - self.cut if args.end else end_midi + 2.0
         self.seconds = self.t1 + 0.5
         ref = load_audio(args.ref)
+        ref = ref[int(round(self.cut * FS)):]
         x0 = load_audio(sim0)
         if args.lag is not None:
             self.lag, q = args.lag, float("nan")
@@ -397,12 +467,12 @@ class Session:
         sh = int(round(self.lag * FS))
         ref = ref[sh:] if sh >= 0 else np.concatenate([np.zeros(-sh), ref])
         self.Fr = features(ref, self.notes, self.onsets, self.gaps, self.t0, self.t1)
-        self.Fs0 = features(x0, self.notes, self.onsets, self.gaps, self.t0, self.t1)
+        self.Fs0 = features(x0, self.notes, self.onsets, self.gaps, self.t0, self.t1, self.Fr)
 
     def evaluate(self, params, weights):
         wav = os.path.join(self.tmp, "eval.wav")
         render(self.renderer, self.midi, wav, params, seconds=self.seconds)
-        Fs = features(load_audio(wav), self.notes, self.onsets, self.gaps, self.t0, self.t1)
+        Fs = features(load_audio(wav), self.notes, self.onsets, self.gaps, self.t0, self.t1, self.Fr)
         return compare(self.Fr, Fs, weights), Fs
 
     def close(self):
@@ -596,6 +666,7 @@ def cmd_selftest(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--renderer", help="path to aether-render (default: build/*/tools/render/aether-render)")
+    ap.add_argument("--instrument", help="instrument override file for all renders (from measure.py fit)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p):
@@ -633,6 +704,8 @@ def main():
     p.set_defaults(fn=cmd_selftest)
 
     args = ap.parse_args()
+    global INSTRUMENT
+    INSTRUMENT = os.path.abspath(args.instrument) if args.instrument else None
     sys.exit(args.fn(args) or 0)
 
 

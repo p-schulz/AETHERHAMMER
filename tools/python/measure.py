@@ -29,7 +29,9 @@ Subcommands
   fit       manifest (+ optional base instrument) -> instrument override JSON
   selftest  render a reference from a known instrument, fit it back
 
-Manifest CSV columns: file, midi, vel (or dyn), start, release, end.
+Manifest CSV columns: file, midi, vel (or dyn), start, release, end
+(optional: section, sync, sync_end). calibration_midi.py writes a MIDI file
+and the matching manifest; record it, then use --audio REC.wav --offset auto.
 start/release/end are seconds in the file (start = rough onset, optional);
 without release the damper is not measured. Files: WAV (any rate/width) or
 AIFF; convert FLAC first (ffmpeg -i x.flac x.wav).
@@ -158,16 +160,23 @@ def env_db(x, fs, hop_s=0.005):
     return 10 * np.log10((x[:n * hop] ** 2).reshape(n, hop).mean(axis=1) + 1e-20), hop
 
 
-def find_onset(x, fs, approx=None):
+def find_onset(x, fs, approx=None, tight=False):
+    """Onset near approx. tight: approx is already accurate to a few ms
+    (a synced manifest), so only the steepest rise within +-30 ms counts;
+    this keeps a soft attack from losing against the previous note's tail."""
     e, hop = env_db(x, fs)
     if approx is not None:
-        a = max(0, int((approx - 0.1) * fs / hop))
-        b = min(len(e), int((approx + 0.4) * fs / hop))
+        lo_s, hi_s = (0.03, 0.03) if tight else (0.1, 0.4)
+        a = max(0, int((approx - lo_s) * fs / hop))
+        b = min(len(e), int((approx + hi_s) * fs / hop))
     else:
         a, b = 0, len(e)
     seg = e[a:b]
     if len(seg) < 3:
         return approx or 0.0
+    if tight:
+        k = 1 + int(np.argmax(np.diff(seg)))
+        return (a + k) * hop / fs
     first = np.argmax(seg > seg.max() - 30)
     lo, hi = max(1, first - 6), min(len(seg) - 1, first + 6)
     k = lo + int(np.argmax(np.diff(seg[lo - 1:hi + 1])))
@@ -290,11 +299,12 @@ def beat_freq(t, resid):
 
 # ---- per-note analysis ---------------------------------------------------
 
-def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, match=None):
+def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, match=None,
+                 tight=False):
     """Measures one note. With `match` (the reference's result for the same
     note), decay rates use the reference's partials and dB ranges, so that a
     noise floor in the reference does not bias the comparison."""
-    t_on = find_onset(x, fs, start)
+    t_on = find_onset(x, fs, start, tight and start is not None)
     t_end = min(len(x) / fs, end if end else len(x) / fs)
     t_stop = min(t_end, release) if release else t_end
     fnom = midi_hz(midi, a4)
@@ -462,11 +472,23 @@ def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, matc
     return res
 
 
-def load_manifest(path):
+def load_manifest(path, audio=None, offset=None, sections=None):
+    """Reads a manifest. audio replaces the file column (one recording of
+    calibration.mid); offset shifts all times (seconds, or "auto": find the
+    sync notes named in the sync/sync_end columns); sections keeps only rows
+    whose section column is listed."""
     base = os.path.dirname(os.path.abspath(path))
-    rows = []
+    audio = os.path.abspath(audio) if audio else None
+    rows, sync = [], (None, None)
+    keep = set(sections.split(",")) if sections else None
     with open(path, newline="") as f:
         for r in csv.DictReader(f):
+            if keep is not None and (r.get("section") or "") not in keep:
+                continue
+            if r.get("sync"):
+                sync = (float(r["sync"]), float(r["sync_end"]) if r.get("sync_end") else None)
+            if audio:
+                r["file"] = audio
             fn = r["file"].strip()
             if not os.path.isabs(fn):
                 fn = os.path.join(base, fn)
@@ -476,6 +498,34 @@ def load_manifest(path):
             num = lambda k: float(r[k]) if r.get(k) not in (None, "") else None
             rows.append({"file": fn, "midi": int(r["midi"]), "vel": int(float(vel)),
                          "start": num("start"), "release": num("release"), "end": num("end")})
+    if offset is None:
+        return rows
+    a, b = 0.0, 1.0                              # recording time = a + b * MIDI time
+    if offset == "auto":
+        if sync[0] is None or not rows:
+            sys.exit("--offset auto needs sync columns in the manifest (calibration_midi.py writes them)")
+        fs, x = load_audio(rows[0]["file"])
+        # first strong onset in the opening seconds: the sync note
+        head = x[:int((sync[0] + 10.0) * fs)]
+        t1 = find_onset(head, fs)
+        a = t1 - sync[0]
+        msg = f"sync: recording lags the MIDI by {a * 1000:+.1f} ms"
+        if sync[1] is not None and (sync[1] + a + 1.0) * fs < len(x):
+            t2 = find_onset(x, fs, sync[1] + a)
+            b = (t2 - t1) / (sync[1] - sync[0])
+            msg += f", clock ratio {b:.6f} ({(b - 1) * 1e6:+.0f} ppm)"
+            if abs(b - 1) > 2e-3:
+                print("  warning: the end sync is far off; check the recording, drift correction disabled")
+                b = 1.0
+            a = t1 - b * sync[0]
+        print(msg)
+    else:
+        a = float(offset)
+    for r in rows:
+        for k in ("start", "release", "end"):
+            if r[k] is not None:
+                r[k] = a + b * r[k]
+        r["tight"] = True
     return rows
 
 
@@ -486,7 +536,7 @@ def analyze_rows(rows, verbose=True, matches=None):
             cache = {r["file"]: load_audio(r["file"])}
         fs, x = cache[r["file"]]
         m = analyze_note(x, fs, r["midi"], r["start"], r["release"], r["end"],
-                         match=matches[i] if matches else None)
+                         match=matches[i] if matches else None, tight=r.get("tight", False))
         m["vel"] = r["vel"]
         m.pop("partials_detail", None)
         out.append(m)
@@ -766,7 +816,7 @@ def estimate_pitch(x, fs, a, b):
 
 
 def cmd_analyze(args):
-    rows = load_manifest(args.manifest)
+    rows = load_manifest(args.manifest, args.audio, args.offset, args.sections)
     print_header()
     res = analyze_rows(rows)
     if args.out:
@@ -804,7 +854,7 @@ def fit(rows, ref, renderer, base_doc, iterations, params, workdir, verbose=True
 
 
 def cmd_fit(args):
-    rows = load_manifest(args.manifest)
+    rows = load_manifest(args.manifest, args.audio, args.offset, args.sections)
     print("reference:")
     print_header()
     ref = analyze_rows(rows)
@@ -928,12 +978,19 @@ def main():
     p.add_argument("--gap-db", type=float, default=45.0, help="silence threshold below the file peak")
     p.add_argument("--skip-release", action="store_true", default=True, help="skip files named *rel* (default)")
     p.set_defaults(fn=cmd_scan)
+    def rec_args(p):
+        p.add_argument("--audio", help="one recording for all rows (replaces the file column)")
+        p.add_argument("--offset", help="shift all manifest times: seconds, or 'auto' (sync notes)")
+        p.add_argument("--sections", help="comma-separated sections to use (default: all)")
+
     p = sub.add_parser("analyze", help="measure the notes of a manifest")
     p.add_argument("manifest")
+    rec_args(p)
     p.add_argument("--out", help="measurements as JSON")
     p.set_defaults(fn=cmd_analyze)
     p = sub.add_parser("fit", help="fit an instrument override to the notes of a manifest")
     p.add_argument("manifest")
+    rec_args(p)
     p.add_argument("--out", required=True, help="instrument override JSON to write")
     p.add_argument("--instrument", help="start from this override instead of the built-in grand")
     p.add_argument("--iterations", type=int, default=3)
