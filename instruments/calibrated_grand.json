@@ -1,7 +1,7 @@
 {
  "name": "Calibrated grand",
  "source": "measure.py fit, 74 notes, 2 iterations",
- "comment": "Fitted to a recording of calibration/calibration.mid (measure.py fit, decay and hammers; radiation corners with refcompare). Plugin settings it was fitted with: Velocity Curve 0.85, Mic Preset ORTF, Mic Distance 1.53 m, Soundboard 1.01, Lid full open, Room on, Reverb Time 0.65 s, Room Size 0.20.",
+ "comment": "Fitted to a recording of calibration/calibration.mid (measure.py fit, decay and hammers; radiation corners and radiation EQ with refcompare). Plugin settings it was fitted with: Velocity Curve 0.85, Mic Preset ORTF, Mic Distance 1.53 m, Soundboard 1.01, Lid full open, Room on, Reverb Time 0.65 s, Room Size 0.20. Needs AETHERHAMMER 0.1.2 or newer (case.eqDb).",
  "keys": {
   "B": {
    "scale": [
@@ -1734,6 +1734,17 @@
  "case": {
   "radHpHz": 45,
   "radLpHz": 5000,
-  "radLpOrder": 3
+  "radLpOrder": 3,
+  "eqDb": [
+   0.0,
+   0.0,
+   -0.5,
+   -1.5,
+   1.3,
+   -0.1,
+   0.4,
+   1.1,
+   -1.5
+  ]
  }
 }
