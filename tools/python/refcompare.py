@@ -24,7 +24,10 @@ Subcommands
   render    MIDI -> WAV with aether-render (and the event list)
   compare   REF.wav + MIDI: feature table and cost for one parameter set
   tune      REF.wav + MIDI + config.json: minimise the cost (Nelder-Mead,
-            or Powell with "method": "powell")
+            or Powell with "method": "powell"). Besides macro parameters,
+            a config may tune instrument file fields of the case and board
+            sections ("case.radLpHz", "board.modalMass"), set on top of
+            --instrument for every render
   selftest  render a synthetic reference with known parameters, tune back
             (--quick: a render compared with itself must cost 0)
 
@@ -376,13 +379,36 @@ def find_renderer(explicit):
 INSTRUMENT = None   # instrument override file for every render (--instrument)
 
 
+INSTRUMENT_SECTIONS = ("case.", "board.")   # parameter prefixes that are instrument file fields
+
+
+def instrument_doc(fields):
+    """The --instrument document with case/board fields replaced
+    ({"case.radLpHz": 6000} sets case.radLpHz)."""
+    doc = {}
+    if INSTRUMENT:
+        with open(INSTRUMENT) as f:
+            doc = json.load(f)
+    for k, v in fields.items():
+        section, name = k.split(".", 1)
+        doc.setdefault(section, {})[name] = v
+    return doc
+
+
 def render(renderer, midi, out_wav, params, seconds=None, events_out=None):
     src = "--score" if midi.endswith(".txt") else "--midi"
     cmd = [renderer, src, midi, "--out", out_wav]
-    if INSTRUMENT:
+    fields = {k: v for k, v in params.items() if k.startswith(INSTRUMENT_SECTIONS)}
+    if fields:
+        inst = out_wav + ".instrument.json"
+        with open(inst, "w") as f:
+            json.dump(instrument_doc(fields), f)
+        cmd += ["--instrument", inst]
+    elif INSTRUMENT:
         cmd += ["--instrument", INSTRUMENT]
     for k, v in params.items():
-        cmd += ["--param", f"{k}={v:.6g}"]
+        if k not in fields:
+            cmd += ["--param", f"{k}={v:.6g}"]
     if seconds:
         cmd += ["--seconds", f"{seconds:.3f}"]
     if events_out:
@@ -554,7 +580,15 @@ def tune(args, cfg):
         print(f"\n{count[0]} evaluations in {time.time() - t_start:.0f} s; best cost {best['cost']:.3f}")
         (terms, rows, Sr, Ss), Fs = s.evaluate(best["params"], weights)
         print_report(terms, rows, Sr, Ss, s.Fr, Fs)
-        print("\nbest parameters:\n  " + " ".join(f"--param {k}={v:.4g}" for k, v in best["params"].items()))
+        macro = {k: v for k, v in best["params"].items() if not k.startswith(INSTRUMENT_SECTIONS)}
+        fields = {k: v for k, v in best["params"].items() if k.startswith(INSTRUMENT_SECTIONS)}
+        print("\nbest parameters:\n  " + " ".join(f"--param {k}={v:.4g}" for k, v in macro.items()))
+        if fields:
+            print("  instrument fields: " + " ".join(f"{k}={v:.4g}" for k, v in fields.items()))
+            if getattr(args, "instrument_out", None):
+                with open(args.instrument_out, "w") as fo:
+                    json.dump(instrument_doc(fields), fo, indent=1)
+                print(f"  wrote {args.instrument_out} (--instrument with these fields)")
         if args.out:
             with open(args.out, "w") as fo:
                 json.dump({"params": best["params"], "cost": best["cost"], "terms": best["terms"],
@@ -695,6 +729,7 @@ def main():
     p.add_argument("--config", required=True, help="JSON: params {symbol: [lo, hi(, start)]}, fixed, weights, maxfev, method")
     p.add_argument("--log", help="CSV log of every evaluation")
     p.add_argument("--out", help="JSON with the best parameters")
+    p.add_argument("--instrument-out", help="instrument override file with the best case/board fields")
     p.set_defaults(fn=cmd_tune)
 
     p = sub.add_parser("selftest", help="tune back known parameters from a synthetic reference")
