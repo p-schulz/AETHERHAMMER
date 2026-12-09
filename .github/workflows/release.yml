@@ -1,7 +1,7 @@
 name: release
 
-# Builds the LV2 and VST3 plugins for x86_64 and aarch64 and publishes them as
-# a GitHub release. Push a tag (git tag v0.1.0 && git push origin v0.1.0), or
+# Builds the LV2 and VST3 plugins for x86_64 and aarch64 and publishes them,
+# with the instrument files in instruments/, as a GitHub release. Push a tag (git tag v0.1.0 && git push origin v0.1.0), or
 # run the workflow by hand for an existing tag.
 #
 # The builds run in Debian 12 (glibc 2.36, GCC 12) with libstdc++ and libgcc
@@ -90,10 +90,16 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          sparse-checkout: instruments
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Collect instrument files
+        run: cp instruments/*.json dist/
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -106,12 +112,15 @@ jobs:
           | --- | --- |
           | `*-linux-x86_64-*.zip` | 64-bit PCs |
           | `*-linux-aarch64-*.zip` | 64-bit Arm: uConsole, Raspberry Pi 4/5 (tuned for Cortex-A72) |
+          | `*.json` | Instrument files (see below) |
 
           Requires glibc 2.36 or newer (Debian 12, Raspberry Pi OS bookworm, Ubuntu 23.04 and newer). Unzip LV2 into `~/.lv2/` and VST3 into `~/.vst3/`. Quality ceiling, engine layout and an optional instrument file are set per device in `~/.config/aetherhammer/device.conf` (see the README).
+
+          `calibrated_grand.json` is the built-in grand fitted to a recording of `calibration/calibration.mid`: strings, decay, hammers and radiation. Save it, for example as `~/.config/aetherhammer/calibrated_grand.json`, and add `instrument = ~/.config/aetherhammer/calibrated_grand.json` to `device.conf`. It was fitted with Velocity Curve 0.85, Mic Preset ORTF, Mic Distance 1.53 m, Soundboard 1.01, Lid Open, Room on, Reverb Time 0.65 s and Room Size 0.20; its `comment` field repeats these.
           EOF
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.zip --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag \
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "AETHERHAMMER $TAG" --notes-file notes.md --generate-notes
           fi

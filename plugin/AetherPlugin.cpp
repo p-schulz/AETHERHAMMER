@@ -141,7 +141,7 @@ protected:
     const char* getMaker() const override { return "AETHERHAMMER"; }
     const char* getHomePage() const override { return DISTRHO_PLUGIN_URI; }
     const char* getLicense() const override { return "MIT"; }
-    uint32_t getVersion() const override { return d_version(0, 1, 0); }
+    uint32_t getVersion() const override { return d_version(0, 1, 1); }
 
     // ---- parameters -------------------------------------------------------
     void initParameter(uint32_t index, Parameter& p) override {
