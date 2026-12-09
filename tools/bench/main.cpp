@@ -45,6 +45,7 @@ Score makeScenario(const std::string& name, double seconds) {
 int main(int argc, char** argv) {
     double fs = 48000, seconds = 10, ghz = 0;
     int block = 128, subBlock = 8, modalFrom = 64;
+    bool horizontal = true;
     std::string only;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -56,9 +57,11 @@ int main(int argc, char** argv) {
         else if (a == "--modal-from") modalFrom = std::atoi(next().c_str());
         else if (a == "--cpu-ghz") ghz = std::atof(next().c_str());
         else if (a == "--scenario") only = next();
-        else { std::puts("usage: aether-bench [--fs HZ] [--seconds S] [--block N] [--subblock N] [--modal-from KEY] [--cpu-ghz G] [--scenario idle|typical|worst]"); return 0; }
+        else if (a == "--one-plane") horizontal = false;
+        else { std::puts("usage: aether-bench [--fs HZ] [--seconds S] [--block N] [--subblock N] [--modal-from KEY] [--cpu-ghz G] [--scenario idle|typical|worst] [--one-plane]"); return 0; }
     }
-    std::printf("fs %.0f Hz, block %d, sub-block %d, modal from key %d, %.0f s per run\n", fs, block, subBlock, modalFrom, seconds);
+    std::printf("fs %.0f Hz, block %d, sub-block %d, modal from key %d, %.0f s per run, %s\n", fs, block, subBlock,
+                modalFrom, seconds, horizontal ? "two string planes" : "one string plane");
     std::printf("%-8s %-8s %9s %9s %9s %10s %9s %8s%s\n", "quality", "scenario", "load %", "p99 blk %", "max blk %", "ns/sample", "strings", "resets",
                 ghz > 0 ? "  cycles/sample" : "");
     const char* qn[] = {"eco", "standard", "high"};
@@ -70,6 +73,7 @@ int main(int argc, char** argv) {
             EngineOptions opt;
             opt.subBlock = subBlock;
             opt.modalFromKey = modalFrom;
+            opt.horizontal = horizontal;
             eng.prepare(fs, block, opt);
             Score score = makeScenario(sc, seconds);
             score.sort();

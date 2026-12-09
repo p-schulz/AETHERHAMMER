@@ -1,14 +1,13 @@
 {
-  "_comment": "Dry stage 2: hammers, velocity curve and duplex. Copy mic_distance and board_level from stage 1 into 'fixed'. Window: the velocity section of calibration.mid.",
+  "_comment": "Dry stage 2: intonation, strike point and duplex. Hammers and vel_curve come from measure.py hammers: set vel_curve in 'fixed' to the value it printed. Copy mic_distance and board_level from stage 1 into 'fixed'. Window: the velocity section of calibration.mid.",
   "params": {
-    "vel_curve":    [0.5, 2.5, 1.0],
     "inton_bass":   [-1.0, 1.0, 0.0],
     "inton_mid":    [-1.0, 1.0, 0.0],
     "inton_treble": [-1.0, 1.0, 0.0],
     "strike_point": [0.8, 1.2, 1.0],
     "duplex":       [0.0, 1.0, 0.5]
   },
-  "fixed": {"room_on": 0, "mic_preset": 1, "lid": 2, "mic_distance": 1.0, "board_level": 1.0},
+  "fixed": {"room_on": 0, "mic_preset": 1, "lid": 2, "mic_distance": 1.0, "board_level": 1.0, "vel_curve": 1.0},
   "weights": {"ltas": 0.5, "spectro": 0.5, "free_decay": 0.0, "brightness": 1.5, "vel_slope": 1.0, "decay": 1.0},
-  "maxfev": 150
+  "maxfev": 100
 }

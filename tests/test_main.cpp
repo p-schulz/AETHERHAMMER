@@ -230,6 +230,55 @@ static void testTwoStageDecay() {
     }
 }
 
+// Horizontal polarisation: with the unisons in tune, a single plane decays in
+// one stage; the horizontal plane adds a slower second stage (aftersound).
+// Switched off (or with zero coupling and zero hammer share) the engine is the
+// single-plane engine.
+static void testPolarisation() {
+    std::printf("[polarisation] second string plane, aftersound\n");
+    struct Case { int key; double e0, e1, l0, l1; };   // early and late windows (s)
+    for (const Case cs : {Case{27, 0.3, 1.3, 4.0, 7.0}, Case{68, 0.1, 0.6, 1.5, 3.0}}) {
+        const int key = cs.key;
+        auto run = [&](bool horizontal, double hHammer, double hProj, std::vector<float>& out) {
+            InstrumentDesc d = makeConcertGrand();
+            for (auto& k : d.keys) { k.hHammer = hHammer; k.hProjection = hProj; }
+            Engine e;
+            e.setInstrument(d);
+            dryRoom(e);
+            e.setParam(ParamId::ChorusWidth, 0.0f);
+            EngineOptions o;
+            o.horizontal = horizontal;
+            e.prepare(kFs, 128, o);
+            Score s;
+            s.on(0.01, key + kFirstMidiNote, 100);
+            std::vector<float> L, R;
+            render(e, s, 7.5, L, R);
+            out = mono(L, R);
+            return double(e.activeCoefficients().keys[key].f0[0]);
+        };
+        std::vector<float> off, on, zero;
+        const double f0 = run(false, 0.0, 0.0, off);
+        run(true, 0.5, 0.3, on);
+        run(true, 0.0, 0.0, zero);
+        auto rates = [&](const std::vector<float>& x, double& early, double& late) {
+            auto db = [&](double t) { return 20 * std::log10(toneAmplitude(x, kFs, f0, t, 0.25) + 1e-20); };
+            early = (db(cs.e0) - db(cs.e1)) / (cs.e1 - cs.e0);
+            late = (db(cs.l0) - db(cs.l1)) / (cs.l1 - cs.l0);
+        };
+        double e0, l0, e1, l1;
+        rates(off, e0, l0);
+        rates(on, e1, l1);
+        std::printf("  key %2d: one plane early %.2f late %.2f dB/s; two planes early %.2f late %.2f dB/s\n", key, e0,
+                    l0, e1, l1);
+        CHECK(l0 > 0.6 * e0, "key %d: one plane should decay in one stage (early %.2f, late %.2f)", key, e0, l0);
+        CHECK(e1 > 1.5 * l1, "key %d: no aftersound with two planes (early %.2f, late %.2f)", key, e1, l1);
+        CHECK(l1 < 0.7 * l0, "key %d: late decay not slower with two planes (%.2f vs %.2f)", key, l1, l0);
+        bool same = off.size() == zero.size();
+        for (size_t i = 0; same && i < off.size(); ++i) same = off[i] == zero[i];
+        CHECK(same, "key %d: zero coupling and zero hammer share should equal the single-plane engine", key);
+    }
+}
+
 // A silently held key resonates when its octave is struck; a damped one does not.
 static void testSympathetic() {
     std::printf("[sympathetic] silently held C3, strike C4\n");
@@ -757,6 +806,7 @@ int main(int argc, char** argv) {
         {"output", testOutputChain},    {"noise", testActionNoise},
         {"duplex", testDuplex},         {"midi", testMidiFile},
         {"instrument", testInstrumentFile},
+        {"polarisation", testPolarisation},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

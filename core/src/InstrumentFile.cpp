@@ -183,6 +183,11 @@ const std::vector<std::pair<std::string, KeyField>>& keyFields() {
         {"duplexRatio", [](KeySpec& k) -> double& { return k.duplexRatio; }},
         {"duplexT60", [](KeySpec& k) -> double& { return k.duplexT60; }},
         {"tuneCents", [](KeySpec& k) -> double& { return k.tuneCents; }},
+        {"hProjection", [](KeySpec& k) -> double& { return k.hProjection; }},
+        {"hBridgeRatio", [](KeySpec& k) -> double& { return k.hBridgeRatio; }},
+        {"hHammer", [](KeySpec& k) -> double& { return k.hHammer; }},
+        {"hDetuneCents", [](KeySpec& k) -> double& { return k.hDetuneCents; }},
+        {"boardKnock", [](KeySpec& k) -> double& { return k.boardKnock; }},
         {"hammer.mass", [](KeySpec& k) -> double& { return k.hammer.mass; }},
         {"hammer.forceAt1mm", [](KeySpec& k) -> double& { return k.hammer.forceAt1mm; }},
         {"hammer.p", [](KeySpec& k) -> double& { return k.hammer.p; }},
@@ -192,7 +197,10 @@ const std::vector<std::pair<std::string, KeyField>>& keyFields() {
     return f;
 }
 
-bool positiveField(const std::string& n) { return n != "tuneCents" && n != "unisonCents" && n != "duplexRatio"; }
+bool positiveField(const std::string& n) {
+    return n != "tuneCents" && n != "unisonCents" && n != "duplexRatio" && n != "hProjection" && n != "hHammer" &&
+           n != "hDetuneCents" && n != "boardKnock";
+}
 
 // Core diameter that gives inharmonicity B at the nominal pitch (B grows
 // monotonically with the core diameter for plain and wound strings).
@@ -306,7 +314,8 @@ bool applyInstrumentOverride(InstrumentDesc& dOut, const std::string& json, std:
             CaseSpec& c = d.caseSpec;
             if (!applyScalars(v, "case",
                               {{"caseFromBoard", &c.caseFromBoard}, {"highBandLoHz", &c.highBandLoHz},
-                               {"highBandHiHz", &c.highBandHiHz}},
+                               {"highBandHiHz", &c.highBandHiHz}, {"radHpHz", &c.radHpHz}, {"radLpHz", &c.radLpHz},
+                               {"radLpOrder", &c.radLpOrder}, {"bassGain", &c.bassGain}},
                               {{"caseModeHz", {c.caseModeHz, kNumCaseModes}}, {"caseModeQ", {c.caseModeQ, kNumCaseModes}}},
                               err))
                 return fail(err);

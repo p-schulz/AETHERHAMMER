@@ -27,6 +27,7 @@ struct EngineOptions {
     int  modalFromKey = 64;     // keys >= this use modal strings (64 = C6)
     bool rigidBridge = false;   // test mode: strings terminate on a rigid bridge, no soundboard
     bool sleepEnabled = true;
+    bool horizontal = true;     // second (horizontal) polarisation of every string
     // Global bridge bus (how strings see the soundboard velocity):
     //  0 Delayed:   board velocity delayed by one sub-block.
     //  1 Predicted: zero-input response of the board over the sub-block, exact
@@ -115,6 +116,12 @@ public:
         float  thX1[kMaxStringsPerKey]{}, thY1[kMaxStringsPerKey]{};
         float  lossY1[kMaxStringsPerKey]{};
         float  disp[kMaxStringsPerKey][2 * kMaxDispSections + 2]{};
+        // waveguide, horizontal polarisation
+        float* bufH[kMaxStringsPerKey]{};
+        int    wH[kMaxStringsPerKey]{};
+        float  thX1H[kMaxStringsPerKey]{}, thY1H[kMaxStringsPerKey]{};
+        float  lossY1H[kMaxStringsPerKey]{};
+        float  dispH[kMaxStringsPerKey][2 * kMaxDispSections + 2]{};
         // modal
         float  q1[kMaxStringsPerKey][kMaxStringModes]{};
         float  q2[kMaxStringsPerKey][kMaxStringModes]{};
@@ -122,6 +129,13 @@ public:
         float  a1e[kMaxStringsPerKey][kMaxStringModes]{};
         float  a2e[kMaxStringsPerKey][kMaxStringModes]{};
         float  vJ1 = 0, vJ2 = 0;
+        float  q1H[kMaxStringsPerKey][kMaxStringModes]{};
+        float  q2H[kMaxStringsPerKey][kMaxStringModes]{};
+        float  qNewH[kMaxStringsPerKey][kMaxStringModes]{};
+        float  a1eH[kMaxStringsPerKey][kMaxStringModes]{};
+        float  a2eH[kMaxStringsPerKey][kMaxStringModes]{};
+        float  vH1 = 0, vH2 = 0;
+        float  FhH1 = 0;         // hammer force of the previous sample (horizontal share)
         float  Fh1 = 0;          // hammer force of the previous sample (modal)
         float  modalDamperApplied = -1;
         // common
@@ -196,6 +210,9 @@ private:
     float vbPeak_[kNumZones]{}; // last sub-block peak, for waking sleeping strings
     float zoneF_[kNumZones][kMaxSubBlock]{};
     float zoneRad_[kNumZones][kMaxSubBlock]{}; // radiation-only bridge force (duplex)
+    float zoneKnock_[kNumZones][kMaxSubBlock]{}; // hammer knock force, high-passed into the board
+    float knockHp_[kNumZones][2]{};
+    float knockA_ = 0;
     float vbPred_[kNumZones][kMaxSubBlock]{}; // bus velocity seen by the strings in the current sub-block
     float ziPred_[kNumZones][kMaxSubBlock]{};  // zero-input board velocity over the sub-block
     float resRing_[kNumZones][kVbRing]{};      // actual - predicted board velocity (hybrid bus)
