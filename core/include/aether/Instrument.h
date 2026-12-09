@@ -38,6 +38,16 @@ struct KeySpec {
     double duplexRatio   = 0.0;     // segment fundamental / string fundamental (= L / L_duplex)
     double duplexT60     = 0.5;     // s, felt and hitch-pin losses
     double tuneCents     = 0.0;     // tuner's offset on top of the computed stretch
+    // Horizontal polarisation (the string's second transverse plane). It
+    // loses energy into the bridge's horizontal give 1/(hBridgeRatio *
+    // bridgeImpedance) and drives the soundboard through bridge rocking with
+    // the factor hProjection (the board moves its termination by the same
+    // factor). It drains far more slowly than the vertical plane and carries
+    // the aftersound.
+    double hProjection   = 0.25;    // bridge rocking: horizontal force -> board, board -> horizontal termination
+    double hBridgeRatio  = 10.0;    // horizontal / vertical bridge impedance
+    double hHammer       = 0.15;    // share of the hammer force in the horizontal plane
+    double hDetuneCents  = 0.15;    // pitch of the horizontal plane against the vertical
 };
 
 struct BoardSpec {

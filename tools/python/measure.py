@@ -12,7 +12,11 @@ the stretch or the bridge sharing the decay with the string losses.
 
 Measured per note
   f1, B         partial frequencies, stiff-string fit
-  t60Fund       late (aftersound) decay at f0, from a loss fit over partials
+  t60Early      decay of the fundamental 0.3-1.3 s after the onset (drives
+                bridgeImpedance and t60Fund together: verticalLoss)
+  t60Late, afterAmp
+                decay of the fundamental from 2 s on and its level
+                extrapolated to the onset (report only; see decay)
   t60High       decay at 3 kHz from a rate-vs-f^2 fit over the partials up to
                 6 kHz (drives t60At4k)
   beatCents     beat rates of the partials (report only: in the model they
@@ -27,6 +31,11 @@ Subcommands
             dynamics pp..ff or Salamander v1..v16); check it by hand
   analyze   manifest -> measurements JSON (with a per-note table)
   fit       manifest (+ optional base instrument) -> instrument override JSON
+  decay     held notes -> per-key bridge, string and horizontal-plane factors
+            so that the fundamental's whole envelope (prompt sound and
+            aftersound) follows the reference; run after fit
+  hammers   velocity series -> per-key hammer stiffness and exponent and the
+            vel_curve parameter
   selftest  render a reference from a known instrument, fit it back
 
 Manifest CSV columns: file, midi, vel (or dyn), start, release, end
@@ -38,7 +47,8 @@ AIFF; convert FLAC first (ffmpeg -i x.flac x.wav).
 
 Examples
   python3 tools/python/measure.py scan samples/ --out notes.csv
-  python3 tools/python/measure.py fit notes.csv --out calibrated.json
+  python3 tools/python/measure.py fit notes.csv --out strings.json
+  python3 tools/python/measure.py decay notes.csv --instrument strings.json --out calibrated.json
   aether-render --instrument calibrated.json --scenario scale --out check.wav
 """
 import argparse
@@ -354,6 +364,7 @@ def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, matc
     if len(high) > 8:
         high = [high[i] for i in np.linspace(0, len(high) - 1, 8).round().astype(int)]
     loudest = max(p[2] for p in found)
+    envs = {}
     ref_parts = {p["n"]: p for p in match.get("partials", [])} if match else None
     for n, f, lv in low + high:
         if ref_parts is not None:
@@ -380,6 +391,7 @@ def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, matc
         floor = max(nf, e.max() - 90)
         fit = two_stage(tt, e, floor)
         p = {"n": int(n), "f": float(fn), "a0": float(np.mean(e[:4]))}
+        envs[int(n)] = (tt, e, floor)
         # a rate needs the partial well above its noise floor
         if ref_parts is not None:
             rp = ref_parts[n]
@@ -415,7 +427,32 @@ def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, matc
             r3 = a + b * 9e6
             if r3 > 0:
                 res["t60High"] = float(60.0 / r3)
-    # pure detuning beats at the same interval (cents) on every partial; keep
+    # two-stage decay of the fundamental at fixed windows (smooth in the model
+    # parameters, unlike a break-point search): early 0.3-1.3 s (vertical
+    # plane: bridge and board drain), late from 2 s to the end of the hold
+    # (aftersound), and the late line's level extrapolated back to the onset
+    # against the initial level.
+    if 1 in envs:
+        tt, e, floor = envs[1]
+        a0 = float(np.mean(e[:4]))
+        if ref_parts is not None and 1 in ref_parts and "floorRel" in ref_parts[1]:
+            floor = a0 + ref_parts[1]["floorRel"]   # the reference's floor, relative to its start
+        sm = uniform_filter1d(e, 20, mode="nearest")
+        w = (tt >= t_on + 0.3) & (tt <= t_on + 1.3) & (sm > floor + 10)
+        if w.sum() > 100:
+            r = -np.polyfit(tt[w], e[w], 1)[0]
+            if r > 0:
+                res["t60Early"] = float(60.0 / r)
+        w = (tt >= t_on + 2.0) & (sm > floor + 10) & (sm > a0 - 50)
+        if t_stop - t_on >= 3.5 and w.sum() > 200 and tt[w][-1] - tt[w][0] > 1.0:
+            sl, ic = np.polyfit(tt[w] - t_on, e[w], 1)
+            if -sl > 0:
+                res["t60Late"] = float(60.0 / -sl)
+                res["afterAmp"] = float(10 ** ((ic - a0) / 20))
+        for p in parts:
+            if p["n"] == 1:
+                p["floorRel"] = float(floor - a0)
+
     # it only when at least two partials agree within 30 %
     bc = np.array([1200 * np.log2(1 + p["beat"] / p["f"]) for p in parts if "beat" in p])
     if len(bc) >= 2:
@@ -652,7 +689,12 @@ def smooth(keys, vals, half, step=3):
 # field -> (measurement key, combine, smoothing half-width in keys)
 FIELDS = {
     "B": ("B", "ratio", 6),
-    "t60Fund": ("t60Fund", "ratio", 6),
+    # early decay of the fundamental: the vertical plane's losses, bridge
+    # (with the board) and string together (split in apply: COUPLED). The
+    # late stage (aftersound) is left to the decay subcommand: its level and
+    # rate depend on three fields at once, and a render without a late stage
+    # gives nothing to take a ratio of.
+    "verticalLoss": ("t60Early", "ratio", 6),
     "t60At4k": ("t60High", "ratio", 9),
     "damperT60": ("damperT60", "ratio", 9),
     "strikeRatio": ("strikeRatio", "ratio", 9),
@@ -717,8 +759,24 @@ def corrections(ref, sim, state, fields=FIELDS):
     return out, report
 
 
+# pseudo-fields that move several description fields by the same ratio
+# (each by ratio ** share)
+COUPLED = {"verticalLoss": (("bridgeImpedance", 0.5), ("t60Fund", 0.5))}
+
+
 def apply_corrections(doc, corr):
     """Fold corrections into an override document (scale curves multiply, add curves add)."""
+    corr = dict(corr)
+    for pseudo, parts in COUPLED.items():
+        if pseudo in corr:
+            mode, anchors = corr.pop(pseudo)
+            for f, share in parts:
+                part = [[k, float(v ** share)] for k, v in anchors]
+                if f in corr:   # two pseudo-fields move it: combine the curves
+                    prev = {"scale": corr[f][1]}
+                    keys = sorted({a[0] for a in part} | {a[0] for a in corr[f][1]})
+                    part = [[k, curve_at(prev, k) * curve_at({"scale": part}, k)] for k in keys]
+                corr[f] = (mode, part)
     doc = json.loads(json.dumps(doc or {}))
     keys = doc.setdefault("keys", {})
     for field, (mode, anchors) in corr.items():
@@ -743,6 +801,374 @@ def apply_corrections(doc, corr):
         for p in keys[field][next(iter(keys[field]))]:
             p[1] = float(f"{p[1]:.6g}")
     return doc
+
+
+# ---- hammers ---------------------------------------------------------------
+#
+# The velocity section of the calibration MIDI plays a few keys at 8 velocities
+# each. Per key, the hammer's stiffness (forceAt1mm, as a factor) and exponent
+# (p, as an offset) are fitted so that the render reproduces how the
+# fundamental's level and the attack's brightness change with velocity; the
+# velocity curve parameter is shared by all keys. Absolute level and absolute
+# brightness are left out: they also depend on microphones and radiation.
+
+def attack_features(x, fs, midi, t_on):
+    """Level of the fundamental 50-350 ms after the onset (dB) and attack
+    brightness: energy from max(1.5 f0, 300 Hz) to 12 kHz against the energy
+    below that edge (down to 0.8 f0), in the first 100 ms (dB)."""
+    fn = midi_hz(midi)
+    f, db = spectrum(x, fs, t_on + 0.05, 0.3)
+    if f is None:
+        return np.nan, np.nan
+    sel = (f > fn * 0.95) & (f < fn * 1.06)          # stretch tuning reaches +40 cents
+    level = float(db[sel].max())
+    f, db = spectrum(x, fs, t_on, 0.1)
+    pw = 10 ** (db / 10)
+    edge = max(1.5 * fn, 300.0)                     # bass: the lowest partials together
+    hi = pw[(f >= edge) & (f <= min(12000.0, 0.45 * fs))].sum()
+    lo = pw[(f >= 0.8 * fn) & (f < edge)].sum()
+    bright = float(10 * np.log10((hi + 1e-30) / (lo + 1e-30)))
+    return level, bright
+
+
+def velocity_groups(rows):
+    """{midi: [(vel, row index), ...]} for keys played at 4 or more velocities."""
+    g = {}
+    for i, r in enumerate(rows):
+        g.setdefault(r["midi"], []).append((r["vel"], i))
+    return {k: sorted(v) for k, v in g.items() if len({a for a, _ in v}) >= 4}
+
+
+def hammer_cost(ref, sim, w_bright):
+    """Per-key cost: shape of level and brightness over velocity (means removed)."""
+    out = {}
+    for k in ref:
+        rl, rb = ref[k][:, 0], ref[k][:, 1]
+        sl, sb = sim[k][:, 0], sim[k][:, 1]
+        ok = ~(np.isnan(rl) | np.isnan(sl))
+        if ok.sum() < 3:
+            out[k] = np.inf
+            continue
+        dl = (sl[ok] - sl[ok].mean()) - (rl[ok] - rl[ok].mean())
+        db = (sb[ok] - sb[ok].mean()) - (rb[ok] - rb[ok].mean())
+        out[k] = float(np.mean((dl / 2.0) ** 2) + w_bright * np.mean((db / 3.0) ** 2))
+    return out
+
+
+def hammer_doc(base, state):
+    """base override with per-key hammer factors folded in."""
+    keys = sorted(state)
+    return apply_corrections(base, {
+        "hammer.forceAt1mm": ("ratio", [[k - 21, float(2.0 ** state[k][0])] for k in keys]),
+        "hammer.p": ("diff", [[k - 21, float(state[k][1])] for k in keys])})
+
+
+def render_hammers(renderer, groups, doc, gamma, workdir, tag):
+    inst = os.path.join(workdir, f"{tag}.json")
+    with open(inst, "w") as f:
+        json.dump(doc, f)
+    lines, files = [], {}
+    for k, vs in groups.items():
+        for v, _ in vs:
+            wav = os.path.join(workdir, f"{tag}_{k}_{v}.wav")
+            lines += [f"= {wav} 0.9", f"0.1 on {k} {v}", f"0.8 off {k} 64"]
+            files[(k, v)] = wav
+    batch = os.path.join(workdir, f"{tag}.txt")
+    with open(batch, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    r = subprocess.run([renderer, "--batch", batch, "--instrument", inst, "--param", "room_on=0",
+                        "--param", f"vel_curve={gamma:.4f}"], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"aether-render failed: {r.stderr.strip()}")
+    feats = {}
+    for k, vs in groups.items():
+        a = []
+        for v, _ in vs:
+            fs, x = load_audio(files[(k, v)])
+            a.append(attack_features(x, fs, k, find_onset(x, fs, 0.1)))
+            os.remove(files[(k, v)])
+        feats[k] = np.array(a)
+    return feats
+
+
+def fit_hammers(groups, ref, renderer, base, workdir, w_bright=0.5, sweeps=8, gamma0=1.0, verbose=True):
+    """Lockstep pattern search: every key moves its own (log2 stiffness factor,
+    exponent offset); each render evaluates one trial point for all keys at once.
+    The velocity curve is tried after each sweep."""
+    state = {k: [0.0, 0.0] for k in groups}
+    step = {k: [1.0, 0.4] for k in groups}
+    p0 = {k: curve_at({"set": [[0, 2.4], [39, 2.8], [87, 3.2]]}, k - 21) for k in groups}
+    gamma, n = gamma0, [0]
+
+    def run(st, g):
+        n[0] += 1
+        sim = render_hammers(renderer, groups, hammer_doc(base, st), g, workdir, f"h{n[0]:03d}")
+        return hammer_cost(ref, sim, w_bright), sim
+
+    cost, sim = run(state, gamma)
+    if verbose:
+        print(f"start: cost {sum(cost.values()):.2f}  " + "  ".join(f"{k}:{c:.1f}" for k, c in cost.items()))
+    for sweep in range(sweeps):
+        moved = set()
+        for d in range(4):
+            trial = {}
+            for k in groups:
+                u, dp = state[k]
+                su, sp = step[k]
+                u, dp = [(u + su, dp), (u - su, dp), (u, dp + sp), (u, dp - sp)][d]
+                u = float(np.clip(u, -2.0, 5.0))
+                dp = float(np.clip(dp, 1.6 - p0[k], 4.5 - p0[k]))
+                trial[k] = [u, dp]
+            c, s_ = run(trial, gamma)
+            for k in groups:
+                if c[k] < cost[k]:
+                    state[k], cost[k], sim[k] = trial[k], c[k], s_[k]
+                    moved.add(k)
+        for k in groups:
+            if k not in moved:
+                step[k] = [step[k][0] / 2, step[k][1] / 2]
+        best_g = None
+        for g in (gamma * 0.85, gamma / 0.85):
+            g = float(np.clip(g, 0.3, 3.0))
+            c, s_ = run(state, g)
+            if sum(c.values()) < sum(cost.values()) - 1e-9 and (best_g is None or sum(c.values()) < best_g[1]):
+                best_g = (g, sum(c.values()), c, s_)
+        if best_g:
+            gamma, cost, sim = best_g[0], best_g[2], best_g[3]
+        if verbose:
+            print(f"sweep {sweep + 1}: cost {sum(cost.values()):.2f}, vel_curve {gamma:.3f}  "
+                  + "  ".join(f"{k}:{c:.1f}" for k, c in cost.items()))
+    return state, gamma, cost, sim
+
+
+def print_hammer_table(groups, ref, sim, state):
+    print(f"\n{'key':>4} {'stiff x':>7} {'p +':>5}   level over velocity, dB from the mean (reference / render)")
+    for k, vs in groups.items():
+        rl, sl = ref[k][:, 0], sim[k][:, 0]
+        print(f"{k:4d} {2 ** state[k][0]:7.2f} {state[k][1]:+5.2f}   "
+              + " ".join(f"{a - np.nanmean(rl):+5.1f}/{b - np.nanmean(sl):+5.1f}" for a, b in zip(rl, sl)))
+    print(f"{'':19s}   brightness over velocity, dB from the mean (reference / render)")
+    for k, vs in groups.items():
+        rb, sb = ref[k][:, 1], sim[k][:, 1]
+        print(f"{k:4d} {'':13s}   " + " ".join(f"{a - np.nanmean(rb):+5.1f}/{b - np.nanmean(sb):+5.1f}"
+                                             for a, b in zip(rb, sb)))
+
+
+# ---- decay -----------------------------------------------------------------
+#
+# The ring section holds each key for several seconds. A piano's fundamental
+# decays in two stages: fast while the vertical plane drains into the bridge,
+# then slowly (aftersound) from the horizontal plane and from the unison's
+# antisymmetric motion, which hardly moves the bridge. Per key, four factors
+# are fitted so that the render's envelope of the fundamental follows the
+# reference over the whole hold: bridgeImpedance (the early drain), hHammer
+# (the horizontal plane's share of the blow: the aftersound's level),
+# hBridgeRatio (the horizontal plane's own bridge drain) and t60Fund (the
+# string's internal loss, the only drain of the antisymmetric motion). The
+# ratio step of fit cannot do this: early and late decay each depend on all
+# four, and where the render has no late stage there is nothing to measure.
+# Neighbouring keys may need different factors (the beat pattern of each
+# chorus depends on its own detuning), but not wildly different ones: a weak
+# penalty on the log2 steps between neighbouring fitted keys keeps a key from
+# chasing its beat phase with implausible values.
+
+# field, first step and bounds of its log2 factor
+DECAY_FIELDS = (("bridgeImpedance", 0.5, -2.5, 2.5),
+                ("hHammer", 1.0, -4.0, 4.0),
+                ("hBridgeRatio", 1.0, -3.0, 3.0),
+                ("t60Fund", 1.0, -4.0, 2.0))
+DECAY_FRAMES = (0.25, 0.1)     # frame length (s); the short one for fast treble decays
+DECAY_SMOOTHNESS = 0.05        # penalty per squared log2 step to a neighbouring key
+
+
+def decay_features(x, fs, midi, t_on, hold, frame=None):
+    """Envelope of the fundamental in frames (mean energy, dB against the peak
+    of the first 150 ms) from one frame after the onset to the end of the
+    hold, the noise floor at that frequency before the onset on the same
+    scale, and the frame length: 0.25 s, or 0.1 s if the longer frames leave
+    fewer than 8 usable ones (frame given: use it)."""
+    fn = midi_hz(midi)
+    f, db = spectrum(x, fs, t_on + 0.3, min(1.0, hold - 0.4))
+    if f is None:
+        return None
+    sel = (f > fn * 0.95) & (f < fn * 1.06)          # stretch tuning reaches +40 cents
+    f1 = float(f[sel][np.argmax(db[sel])])
+    tt, e = heterodyne_env(x, fs, f1, max(0.0, t_on - 0.6), t_on + hold, float(np.clip(0.3 * f1, 4.0, 40.0)))
+    if tt is None:
+        return None
+    peak = e[(tt >= t_on) & (tt < t_on + 0.15)].max()
+    pre = tt < t_on - 0.03
+    floor = float(np.median(e[pre])) - peak if pre.sum() >= 20 else -200.0
+    p = 10 ** ((e - peak) / 10)
+    for fr in ((frame,) if frame else DECAY_FRAMES):
+        env = []
+        for c in np.arange(fr, hold - fr / 2, fr):
+            w = (tt >= t_on + c - fr / 2) & (tt < t_on + c + fr / 2)
+            env.append(10 * np.log10(p[w].mean() + 1e-30))
+        env = np.array(env)
+        if frame or usable_frames(env, floor).sum() >= 8:
+            break
+    return env, floor, fr
+
+
+def usable_frames(env, floor):
+    """Frames where the reference is 10 dB above its floor and within 60 dB of
+    its peak, up to the first frame that is not."""
+    return np.cumprod((env > floor + 10) & (env > -60)).astype(bool)
+
+
+def decay_cost(ref, sim):
+    """Per-key mean square of the envelope difference in units of 2 dB over
+    the reference's usable frames."""
+    out = {}
+    for k, (re_, floor, _) in ref.items():
+        if sim.get(k) is None:
+            out[k] = np.inf
+            continue
+        se = sim[k][0]
+        n = min(len(re_), len(se))
+        ok = usable_frames(re_[:n], floor)
+        if ok.sum() < 4:
+            out[k] = np.inf
+            continue
+        d = np.maximum(se[:n][ok], floor) - re_[:n][ok]
+        out[k] = float(np.mean((d / 2.0) ** 2))
+    return out
+
+
+def decay_doc(base, state):
+    """base override with the per-key decay factors folded in."""
+    keys = sorted(state)
+    return apply_corrections(base, {f: ("ratio", [[k - 21, float(2.0 ** state[k][i])] for k in keys])
+                                    for i, (f, *_) in enumerate(DECAY_FIELDS)})
+
+
+def run_batches(renderer, chunks, inst, params, workdir, tag):
+    """Renders batch files in parallel processes (one per chunk of lines)."""
+    procs = []
+    for j, lines in enumerate(chunks):
+        if not lines:
+            continue
+        batch = os.path.join(workdir, f"{tag}_{j}.txt")
+        with open(batch, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        cmd = [renderer, "--batch", batch, "--instrument", inst, "--param", "room_on=0"]
+        for k, v in (params or {}).items():
+            cmd += ["--param", f"{k}={v}"]
+        procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True))
+    for pr in procs:
+        err = pr.communicate()[1]
+        if pr.returncode:
+            sys.exit(f"aether-render failed: {err.strip()}")
+
+
+def render_decays(renderer, notes, doc, workdir, tag, params=None, jobs=None, frames=None):
+    """notes: {midi: (vel, hold)} -> {midi: decay_features of the render}
+    (frames: {midi: frame length}, normally the reference's)."""
+    inst = os.path.join(workdir, f"{tag}.json")
+    with open(inst, "w") as f:
+        json.dump(doc, f)
+    jobs = jobs or os.cpu_count() or 1
+    chunks, files = [[] for _ in range(jobs)], {}
+    # longest first, dealt round-robin: the chunks take about the same time
+    for j, (k, (v, hold)) in enumerate(sorted(notes.items(), key=lambda kv: -kv[1][1])):
+        wav = os.path.join(workdir, f"{tag}_{k}.wav")
+        chunks[j % jobs] += [f"= {wav} {0.1 + hold + 0.05:.3f}", f"0.1 on {k} {v}"]
+        files[k] = wav
+    run_batches(renderer, chunks, inst, params, workdir, tag)
+    out = {}
+    for k, (v, hold) in notes.items():
+        fs, x = load_audio(files[k])
+        out[k] = decay_features(x, fs, k, find_onset(x, fs, 0.1), hold, (frames or {}).get(k))
+        os.remove(files[k])
+    return out
+
+
+def decay_penalty(state, keys, k, x):
+    """Smoothness penalty of key k at factors x against its fitted neighbours."""
+    j = keys.index(k)
+    nb = [keys[i] for i in (j - 1, j + 1) if 0 <= i < len(keys)]
+    return DECAY_SMOOTHNESS * sum((a - b) ** 2 for n in nb for a, b in zip(x, state[n])) / max(1, len(nb))
+
+
+def fit_decays(notes, ref, renderer, base, workdir, sweeps=8, params=None, verbose=True):
+    """Lockstep pattern search, as in fit_hammers: every key moves its own
+    log2 factors, one render per trial direction for all keys at once."""
+    nf = len(DECAY_FIELDS)
+    # keys whose reference decays too fast for 4 frames are left out: they
+    # take the factors of the nearest fitted key
+    fitted = sorted(k for k in ref if usable_frames(*ref[k][:2]).sum() >= 4)
+    state = {k: [0.0] * nf for k in fitted}
+    step = {k: [d[1] for d in DECAY_FIELDS] for k in fitted}
+    frames = {k: ref[k][2] for k in ref}
+    n = [0]
+
+    def run(st):
+        n[0] += 1
+        sim = render_decays(renderer, {k: notes[k] for k in st}, decay_doc(base, st), workdir,
+                            f"d{n[0]:03d}", params, frames=frames)
+        return decay_cost(ref, sim), sim
+
+    def total(env_cost, st):
+        return {k: env_cost[k] + decay_penalty(st, fitted, k, st[k]) for k in fitted}
+
+    def show(label, env_cost):
+        print(f"{label}: envelope {sum(env_cost[k] for k in fitted):.1f}, penalty "
+              f"{sum(decay_penalty(state, fitted, k, state[k]) for k in fitted):.1f}  "
+              + "  ".join(f"{k}:{env_cost[k]:.1f}" for k in fitted), flush=True)
+
+    env, sim = run(state)
+    cost = total(env, state)
+    if verbose:
+        show("start", env)
+    for sweep in range(sweeps):
+        moved = set()
+        for d in range(2 * nf):
+            i, sign = d // 2, (1, -1)[d % 2]
+            trial = {}
+            for k in fitted:
+                t = list(state[k])
+                t[i] = float(np.clip(t[i] + sign * step[k][i], DECAY_FIELDS[i][2], DECAY_FIELDS[i][3]))
+                trial[k] = t
+            c, s_ = run(trial)
+            for k in fitted:
+                ck = c[k] + decay_penalty(state, fitted, k, trial[k])
+                if ck < cost[k]:
+                    state[k], env[k], sim[k] = trial[k], c[k], s_[k]
+                    moved.add(k)
+            cost = total(env, state)     # neighbours may have moved
+        for k in fitted:
+            if k not in moved:
+                step[k] = [s / 2 for s in step[k]]
+        if verbose:
+            show(f"sweep {sweep + 1}", env)
+    return state, env, sim
+
+
+def smooth_decays(state, half=4):
+    """Robust local average of each log2 factor across keys."""
+    keys = sorted(state)
+    out = {k: list(state[k]) for k in keys}
+    for i in range(len(DECAY_FIELDS)):
+        anchors = smooth(keys, [state[k][i] for k in keys], half, step=1)
+        for k in keys:
+            out[k][i] = curve_at({"add": anchors}, k) if anchors else state[k][i]
+    return out
+
+
+def print_decay_table(ref, sim, state):
+    times = [0.5, 1, 2, 3, 4, 6, 8]
+    print(f"\n{'key':>4} " + " ".join(f"{f[:8]:>8}" for f, *_ in DECAY_FIELDS)
+          + "   fundamental, dB at " + " ".join(f"{t:g}" for t in times) + " s (reference / render)")
+    for k in sorted(state):
+        re_, floor, fr = ref[k]
+        se = sim[k][0] if sim.get(k) is not None else np.full(len(re_), np.nan)
+        cells = []
+        for t in times:
+            j = int(round(t / fr)) - 1
+            if j < min(len(re_), len(se)) and re_[j] > floor + 10:
+                cells.append(f"{re_[j]:5.1f}/{se[j]:5.1f}")
+        print(f"{k:4d} " + " ".join(f"{2 ** v:8.3f}" for v in state[k]) + "   " + " ".join(cells))
 
 
 # ---- subcommands ---------------------------------------------------------
@@ -824,7 +1250,7 @@ def cmd_analyze(args):
             json.dump(res, f, indent=1, default=float)
 
 
-def fit(rows, ref, renderer, base_doc, iterations, params, workdir, verbose=True):
+def fit(rows, ref, renderer, base_doc, iterations, params, workdir, verbose=True, fields=FIELDS):
     doc = json.loads(json.dumps(base_doc or {}))
     history, state = [], {}
     for it in range(iterations):
@@ -835,7 +1261,7 @@ def fit(rows, ref, renderer, base_doc, iterations, params, workdir, verbose=True
         os.makedirs(simdir, exist_ok=True)
         sim_rows = render_rows(renderer, rows, ref, simdir, inst, params)
         sim = analyze_rows(sim_rows, verbose=False, matches=ref)
-        corr, rep = corrections(ref, sim, state)
+        corr, rep = corrections(ref, sim, state, fields)
         if verbose:
             print(f"\niteration {it + 1}: reference / render before this step")
             for k, v in rep.items():
@@ -845,7 +1271,7 @@ def fit(rows, ref, renderer, base_doc, iterations, params, workdir, verbose=True
                     unit = " cents" if FIELDS[k][1] == "diff" else "x"
                     print(f"  {k:12s} {v['keys']:3d} keys, median {v['median']:.3f}{unit}, "
                           f"sensitivity {v['sensitivity']:.2f}")
-        missing = [f for f in FIELDS if f not in rep]
+        missing = [f for f in fields if f not in rep]
         if verbose and missing:
             print(f"  not measured (kept as they are): {', '.join(missing)}")
         history.append(rep)
@@ -864,13 +1290,118 @@ def cmd_fit(args):
             base = json.load(f)
     work = os.path.abspath(args.workdir or tempfile.mkdtemp(prefix="aether-measure-"))
     try:
-        doc, hist = fit(rows, ref, find_renderer(args.renderer), base, args.iterations, {}, work)
+        fields = FIELDS
+        if args.fields:
+            names = args.fields.split(",")
+            bad = [f for f in names if f not in FIELDS]
+            if bad:
+                sys.exit(f"unknown fields {', '.join(bad)}; choose from {', '.join(FIELDS)}")
+            fields = {f: FIELDS[f] for f in names}
+        doc, hist = fit(rows, ref, find_renderer(args.renderer), base, args.iterations, {}, work, fields=fields)
         doc.setdefault("name", "Fitted to " + os.path.basename(args.manifest))
         doc["source"] = f"measure.py fit, {len(rows)} notes, {args.iterations} iterations"
         a4 = 440 * 2 ** (hist[0].get("a4Offset", 0.0) / 1200)
         with open(args.out, "w") as f:
             json.dump(doc, f, indent=1)
         print(f"\nwrote {args.out}; reference A4 = {a4:.2f} Hz (set the tuning_a4 parameter)")
+    finally:
+        if not args.workdir:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def cmd_hammers(args):
+    rows = load_manifest(args.manifest, args.audio, args.offset, args.sections or "velocity")
+    groups = velocity_groups(rows)
+    if not groups:
+        sys.exit("no key is played at 4 or more velocities in these rows")
+    cache, ref = {}, {}
+    for k, vs in groups.items():
+        a = []
+        for v, i in vs:
+            r = rows[i]
+            if r["file"] not in cache:
+                cache = {r["file"]: load_audio(r["file"])}
+            fs, x = cache[r["file"]]
+            a.append(attack_features(x, fs, k, find_onset(x, fs, r["start"], r.get("tight", False))))
+        ref[k] = np.array(a)
+    print(f"{len(groups)} keys: " + ", ".join(f"{k} ({len(v)} velocities)" for k, v in groups.items()))
+    base = {}
+    if args.instrument:
+        with open(args.instrument) as f:
+            base = json.load(f)
+    work = os.path.abspath(args.workdir or tempfile.mkdtemp(prefix="aether-hammers-"))
+    os.makedirs(work, exist_ok=True)
+    try:
+        state, gamma, cost, sim = fit_hammers(groups, ref, find_renderer(args.renderer), base, work,
+                                              args.bright_weight, args.sweeps, args.vel_curve)
+        print_hammer_table(groups, ref, sim, state)
+        doc = hammer_doc(base, state)
+        doc.setdefault("name", "Fitted to " + os.path.basename(args.manifest))
+        doc["comment"] = (f"hammers fitted with vel_curve = {gamma:.3f}; set that parameter. "
+                          + doc.get("comment", ""))
+        with open(args.out, "w") as f:
+            json.dump(doc, f, indent=1)
+        print(f"\nwrote {args.out}; set the vel_curve parameter to {gamma:.3f}")
+    finally:
+        if not args.workdir:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def decay_reference(rows):
+    """{midi: (vel, hold)} and {midi: decay_features} of the held notes
+    (1.5 s or longer, first row per key)."""
+    notes, ref, cache = {}, {}, {}
+    for r in rows:
+        if r["file"] not in cache:
+            cache = {r["file"]: load_audio(r["file"])}
+        fs, x = cache[r["file"]]
+        t_on = find_onset(x, fs, r["start"], r.get("tight", False))
+        stop = r["release"] if r.get("release") else r["end"]
+        hold = stop - t_on - 0.05
+        if hold < 1.5 or r["midi"] in ref:
+            continue
+        f = decay_features(x, fs, r["midi"], t_on, hold)
+        if f is None:
+            continue
+        notes[r["midi"]], ref[r["midi"]] = (r["vel"], hold), f
+    return notes, ref
+
+
+def decay_fit(rows, renderer, base, work, sweeps, smooth_keys, verbose=True):
+    """decay_reference + fit_decays + smoothing; returns (doc, cost, ref, sim)."""
+    notes, ref = decay_reference(rows)
+    if not ref:
+        sys.exit("no held notes (1.5 s or longer) in these rows")
+    if verbose:
+        print(f"{len(ref)} keys: " + ", ".join(f"{k} ({notes[k][1]:.1f} s)" for k in sorted(ref)))
+    state, cost, sim = fit_decays(notes, ref, renderer, base, work, sweeps, verbose=verbose)
+    if smooth_keys > 0:
+        state = smooth_decays(state, smooth_keys)
+        sim = render_decays(renderer, notes, decay_doc(base, state), work, "smoothed",
+                            frames={k: ref[k][2] for k in ref})
+        cost = decay_cost(ref, sim)
+        if verbose:
+            print(f"smoothed over +-{smooth_keys} keys: cost "
+                  f"{sum(c for c in cost.values() if np.isfinite(c)):.1f}")
+    if verbose:
+        print_decay_table(ref, sim, state)
+    return decay_doc(base, state), cost, ref, sim
+
+
+def cmd_decay(args):
+    rows = load_manifest(args.manifest, args.audio, args.offset, args.sections or "ring")
+    base = {}
+    if args.instrument:
+        with open(args.instrument) as f:
+            base = json.load(f)
+    work = os.path.abspath(args.workdir or tempfile.mkdtemp(prefix="aether-decay-"))
+    os.makedirs(work, exist_ok=True)
+    try:
+        doc, cost, ref, sim = decay_fit(rows, find_renderer(args.renderer), base, work, args.sweeps, args.smooth)
+        doc.setdefault("name", "Fitted to " + os.path.basename(args.manifest))
+        with open(args.out, "w") as f:
+            json.dump(doc, f, indent=1)
+        print(f"\nwrote {args.out}")
     finally:
         if not args.workdir:
             shutil.rmtree(work, ignore_errors=True)
@@ -883,6 +1414,9 @@ def cmd_selftest(args):
     truth = {"keys": {
         "B": {"scale": [[0, 1.3], [87, 0.8]]},
         "t60Fund": {"scale": [[0, 0.7], [87, 1.4]]},
+        "bridgeImpedance": {"scale": [[0, 1.5], [87, 0.8]]},
+        "hBridgeRatio": {"scale": [[0, 0.6], [87, 1.5]]},
+        "hHammer": {"scale": [[0, 1.6], [87, 1.0]]},
         "t60At4k": {"scale": [[0, 1.5], [87, 1.0]]},
         "damperT60": {"scale": [[0, 1.6], [87, 1.6]]},
         "strikeRatio": {"scale": [[0, 0.85], [87, 0.85]]},
@@ -932,6 +1466,12 @@ def cmd_selftest(args):
     ref = analyze_rows(rows)
     doc, hist = fit(rows, ref, renderer, {}, args.iterations, {}, work)
     a4_offset = hist[0].get("a4Offset", 0.0)  # fit moves the common pitch offset to tuning_a4
+    dcost = None
+    if args.decay_sweeps > 0:
+        print("\ndecay of the fundamental:")
+        ddir = os.path.join(work, "decay")
+        os.makedirs(ddir, exist_ok=True)
+        doc, dcost, _, _ = decay_fit(rows, renderer, doc, ddir, args.decay_sweeps, 0)
     with open(os.path.join(work, "fitted.json"), "w") as f:
         json.dump(doc, f, indent=1)
 
@@ -943,7 +1483,7 @@ def cmd_selftest(args):
             return json.load(f)["keys"]
     dt, df = dump(tpath), dump(os.path.join(work, "fitted.json"))
     lo, hi = min(keys), max(keys)
-    checks = {"B": ("nominalB", "rel", 0.05), "t60Fund": ("t60Fund", "rel", 0.15),
+    checks = {"B": ("nominalB", "rel", 0.05),
               "t60At4k": ("t60At4k", "rel", 0.25), "damperT60": ("damperT60", "rel", 0.15),
               "strikeRatio": ("strikeRatio", "rel", 0.12), "tuneCents": ("tuneCents", "abs", 1.0)}
     print(f"\nrecovery over keys {lo}..{hi} (fitted vs. true; worst keys in brackets):")
@@ -951,6 +1491,8 @@ def cmd_selftest(args):
     for name, (fld, kind, tol) in checks.items():
         errs = []
         for k in range(lo, hi + 1):
+            if name == "t60At4k" and dt[k]["f0"] >= 2000:
+                continue  # no partial between f0 and 4 kHz: t60Fund and t60At4k are one loss there
             a, b = df[k][fld], dt[k][fld]
             if name == "tuneCents":
                 a += a4_offset
@@ -961,9 +1503,18 @@ def cmd_selftest(args):
         ok &= good
         unit = "%" if kind == "rel" else " c"
         scale = 100 if kind == "rel" else 1
-        worst = np.argsort(errs)[-3:][::-1] + lo
+        worst = np.argsort(errs)[-3:][::-1] + lo   # (t60At4k: the skipped keys are the top ones)
         print(f"  {name:12s} median {scale * med:6.2f}{unit}  p90 {scale * p90:6.2f}{unit}  "
               f"(limit {scale * tol:.0f}{unit}) {'ok' if good else 'FAIL'}  [{', '.join(str(k) for k in worst)}]")
+    # The losses of the two planes are not separable field by field (the
+    # bridge, the string and the horizontal plane share the envelope of the
+    # fundamental); check that the fitted instrument reproduces it instead.
+    if dcost is not None:
+        rms = np.array([2.0 * np.sqrt(c) for c in dcost.values() if np.isfinite(c)])
+        good = len(rms) >= 5 and float(np.median(rms)) < 1.0
+        ok &= good
+        print(f"  {'envelope':12s} median {np.median(rms):6.2f} dB  p90 {np.percentile(rms, 90):6.2f} dB  "
+              f"(RMS over the hold, limit 1 dB, {len(rms)} keys) {'ok' if good else 'FAIL'}")
     print("selftest " + ("passed" if ok else "FAILED") + f" (files in {work})")
     return 0 if ok else 1
 
@@ -994,13 +1545,34 @@ def main():
     p.add_argument("--out", required=True, help="instrument override JSON to write")
     p.add_argument("--instrument", help="start from this override instead of the built-in grand")
     p.add_argument("--iterations", type=int, default=3)
+    p.add_argument("--fields", help="comma-separated fields to fit (default: all of " + ", ".join(FIELDS) + ")")
     p.add_argument("--workdir", help="keep renders and intermediate files here")
     p.set_defaults(fn=cmd_fit)
+    p = sub.add_parser("hammers", help="fit hammer stiffness, exponent and velocity curve to a velocity series")
+    p.add_argument("manifest")
+    rec_args(p)
+    p.add_argument("--out", required=True, help="instrument override JSON to write")
+    p.add_argument("--instrument", help="start from this override (normally the result of fit)")
+    p.add_argument("--sweeps", type=int, default=8)
+    p.add_argument("--vel-curve", type=float, default=1.0, help="start value of the vel_curve parameter")
+    p.add_argument("--bright-weight", type=float, default=0.5, help="weight of brightness against level")
+    p.add_argument("--workdir", help="keep intermediate files here")
+    p.set_defaults(fn=cmd_hammers)
+    p = sub.add_parser("decay", help="fit the two-stage decay of the fundamental to held notes")
+    p.add_argument("manifest")
+    rec_args(p)
+    p.add_argument("--out", required=True, help="instrument override JSON to write")
+    p.add_argument("--instrument", help="start from this override (normally the result of fit)")
+    p.add_argument("--sweeps", type=int, default=8)
+    p.add_argument("--smooth", type=int, default=0, help="smooth the factors over +-N keys (default 0: off)")
+    p.add_argument("--workdir", help="keep intermediate files here")
+    p.set_defaults(fn=cmd_decay)
     p = sub.add_parser("selftest", help="fit back a known instrument from AETHERHAMMER renders")
     p.add_argument("--workdir")
     p.add_argument("--step", type=int, default=3, help="key spacing of the reference notes")
     p.add_argument("--noise-db", type=float, help="degrade the reference: 44.1 kHz/16 bit, noise this far below peak")
     p.add_argument("--iterations", type=int, default=3)
+    p.add_argument("--decay-sweeps", type=int, default=4, help="sweeps of the decay fit after fit (0: skip it)")
     p.set_defaults(fn=cmd_selftest)
     args = ap.parse_args()
     sys.exit(args.fn(args) or 0)

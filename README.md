@@ -20,8 +20,9 @@ The first target is the Phosphor Machine host on a uConsole (Raspberry Pi CM4, D
 | Strings, A0–B5 | Digital waveguide:<br>• fractional delay with a Thiran allpass<br>• one-pole loss filter<br>• dispersion from 2–8 fitted biquad allpasses |
 | Strings, C6–C8 | Modal (up to 24 modes per string), coupled to the bridge through its velocity |
 | Unisons | Seeded detuning plus a shared bridge junction per chorus. This gives Weinreich two-stage decay. |
+| Polarisations | Two planes per string. The vertical plane drives the bridge. The horizontal plane gets a share of the blow (`hHammer`) and is detuned by `hDetuneCents`. It drains through its own, stiffer bridge admittance (`hBridgeRatio`) and reaches the board only through bridge rocking (`hProjection`). This gives single strings an aftersound and adds to the unisons' two-stage decay. |
 | Soundboard | Orthotropic plate modes (low band) with 4 bridge zones, feeding back to all strings. High band: a parallel resonator bank (32/48/64 sections by quality) driven by the resistive bridge velocity of each zone. |
-| Bridge bus | Hybrid: strings see the board's exact zero-input response over each sub-block plus the delayed in-block residual. At 8 samples the error against a sample-exact reference is −34 dB (plain delay: −20 dB). |
+| Bridge bus | Hybrid: strings see the board's exact zero-input response over each sub-block plus the delayed in-block residual. At 8 samples the error against a sample-exact reference is −33 dB (plain delay: −19 dB). |
 | Duplex scale | Rear string segment with 2 modes per key from C♯3 (key 30) up; length ratio 3.0–4.0 with ±1.2 % scatter, T60 0.8 → 0.3 s. Driven by the string's share of the bridge velocity. |
 | Action noises | Finger on key, key bed, back check, pedal thump and rumble, damper kick on lift (staggered by key) and damper friction on landing. Noises go into the case, the board or the strings, never straight to the output. |
 | Output chain | 4 board zones plus a case source with 6 modes. Lid (closed / half / open) as a mirror plane with rim diffraction and transmission, floor image, 4 microphone presets (Player, AB close, ORTF, Hall far), 3rd-order Lagrange path delays, first-order wall images and an 8/16-line Jot FDN with the level set from the diffuse-field ratio. |
@@ -177,18 +178,31 @@ python3 tools/python/measure.py fit notes.csv --out grand.json
 
 | Field | Measured as | Self-test, clean / −70 dB noise (median, 90th percentile) |
 | --- | --- | --- |
-| `B` | Stiff-string fit of the partial frequencies | 0.4 % / 0.4 %; p90 4.7 % / 5.7 % |
-| `tuneCents` | f1 against the model's stretch; the common offset goes to `tuning_a4` | 0.13 c / 0.07 c; p90 0.5 c |
-| `t60Fund` | Mean decay rate of the lowest partial while the key is held | 1.4 % / 4.6 %; p90 9 % / 16 % |
-| `t60At4k` | Decay rate against f² over the partials up to 6 kHz, read at 3 kHz | 10 % / 23 %; p90 22 % / 33 % |
-| `damperT60` | Broadband decay after release (needs notes released after about 1 s) | 2 % / 1 %; p90 18 % / 8 % |
-| `strikeRatio` | Comb notches \|sin(πnβ)\| in the initial partial levels (needs ≥ 10 partials: bass and tenor) | 0.3 % / 0.1 % |
+| `B` | Stiff-string fit of the partial frequencies | 0.45 % / 0.41 %; p90 4.4 % / 5.0 % |
+| `tuneCents` | f1 against the model's stretch; the common offset goes to `tuning_a4` | 0.12 c / 0.08 c; p90 0.5 c |
+| `bridgeImpedance`, `t60Fund` | Decay of the fundamental 0.3–1.3 s after the onset (`verticalLoss`: both fields move by the square root of the ratio). `decay` then fits the whole envelope. | checked as the envelope (below) |
+| `t60At4k` | Decay rate against f² over the partials up to 6 kHz, read at 3 kHz | 10 % / 18 %; p90 36 % / 41 % (keys below 2 kHz) |
+| `damperT60` | Broadband decay after release (needs notes released after about 1 s) | 1.3 % / 1.0 %; p90 18 % / 4 % |
+| `strikeRatio` | Comb notches \|sin(πnβ)\| in the initial partial levels (needs ≥ 10 partials: bass and tenor) | 4.4 % / 4.4 %; p90 6.5 % / 6.1 % |
 
 How the fit works: every quantity is measured twice with the same code, on the recording and on an AETHERHAMMER render of the same note (same key, velocity, hold time). The override is corrected by the ratio, smoothed across keys. Estimator bias cancels that way, and the measured values never have to equal the model's spec values. The render is measured over the same partials and dB ranges as the recording, so a noise floor in the recording does not bias the decays. Later iterations divide the correction by the sensitivity measured in the previous one (a secant step). That matters for the decays: the bridge carries part of the loss, so the measured decay moves only 0.4–0.7× as far as `t60Fund` or `t60At4k`.
 
-`selftest` renders a reference with a known instrument (B, both losses, damper, strike point and tuning all changed), fits it back from the default grand in 3 iterations (about 3 minutes), and reports the errors in the table above. `--noise-db -70` turns the reference into 44.1 kHz, 16-bit audio with a noise floor first.
+`selftest` renders a reference with a known instrument and fits it back from the default grand: 3 `fit` iterations, then 4 `decay` sweeps (about 11 minutes on 4 cores). The known instrument changes B, string loss, bridge impedance, the horizontal plane's bridge ratio and hammer share, high-band loss, damper, strike point and tuning. The table above lists the errors. Bridge, string loss and horizontal plane are not separable field by field: several combinations give the same sound. They are checked on the result instead, the envelope of the fundamental over the hold: RMS 0.40 dB / 0.42 dB median, 1.2 dB / 1.1 dB p90 per key. `strikeRatio` was recovered to 0.3 % while the known instrument differed only in the fields `fit` measures. The bridge and hammer-share differences now in it shift the notch estimate in the bass. `--noise-db -70` turns the reference into 44.1 kHz, 16-bit audio with a noise floor first. `--decay-sweeps 0` skips `decay`.
 
-Not fitted (reported only): beat rates, because in the model they come from bridge coupling as much as from unison detuning; and duplex peaks, which are too weak to find in most notes. Hammers and soundboard are not measured; they need a fit with simulation in the loop on the attack spectra, which is the next step.
+Not fitted (reported only): beat rates, because in the model they come from bridge coupling as much as from unison detuning; and duplex peaks, which are too weak to find in most notes. The soundboard is not measured.
+
+`decay` fits what a ratio step cannot: the two-stage envelope of the fundamental. A struck string first drains quickly into the bridge (prompt sound). What is left decays slowly (aftersound). That remainder is the horizontal plane plus the antisymmetric motion of the unison strings, which barely moves the bridge. Level and rate of both stages depend on four fields at once, and a render without a late stage gives nothing to take a ratio of. So `decay` renders all held notes for every trial and fits four log2 factors per key directly on the envelope:
+
+| Factor | Mainly moves |
+| --- | --- |
+| `bridgeImpedance` | the early drain (prompt sound) |
+| `hHammer` | the aftersound's level |
+| `hBridgeRatio` | the horizontal plane's own drain |
+| `t60Fund` | the string's internal loss, the only drain of the antisymmetric unison motion |
+
+The envelope is the fundamental's energy in 0.25 s frames, relative to the attack peak. Where the reference decays too fast for 8 such frames (the top octave) the frames are 0.1 s. Frames count down to 10 dB above the reference's noise floor or 60 dB below the peak. The cost is the mean squared difference in units of 2 dB. All keys move in lockstep: one render of all held notes per trial direction, 8 directions per sweep, and a key's steps halve when it does not improve. A weak penalty on the log2 steps between neighbouring keys (0.05 per squared step) keeps a key from chasing its beat phase with implausible values. On 4 cores one trial of 45 notes takes about 20 s; 8 sweeps take 25 minutes. The fitted factors are not smoothed across keys: each chorus has its own detuning and so its own beat pattern, and smoothing doubled the error. Keys between the fitted ones interpolate the factors.
+
+`hammers` fits per key the hammer stiffness (a factor on `hammer.forceAt1mm`) and felt exponent (an offset on `hammer.p`), plus the global `vel_curve` parameter, to a velocity series (the `velocity` section). It compares how two features change over velocity, each with its mean removed. The first is the fundamental's level 50–350 ms after the onset. The second is the attack brightness: energy from max(1.5 f0, 300 Hz) to 12 kHz against the energy below, in the first 100 ms. Absolute level and absolute brightness are left out: they depend on the microphones. The search is the same lockstep pattern search, with `vel_curve` tried at ×0.85 and ÷0.85 after each sweep.
 
 Recording a calibration set by hand: per key (every 2–3 keys is enough), one note at mf left to ring for at least 5 s in the bass and 2 s in the treble, and one note released after 1 s. Use close microphones in a dry room; reverberation lengthens the measured decays and hides the damper. Easier: play the calibration MIDI below.
 
@@ -199,9 +213,9 @@ Recording a calibration set by hand: per key (every 2–3 keys is enough), one n
 | Section | MIDI time (s) | Content | Used by |
 | --- | --- | --- | --- |
 | `sync` | 1.0–3.0 | Staccato C5; another one at 697.2 | offset and clock drift |
-| `ring` | 3.5–346.9 | Every 2nd key at velocity 80, held 10 s (bass) to 3 s (treble) | `measure.py`: tuning, B, string losses |
+| `ring` | 3.5–346.9 | Every 2nd key at velocity 80, held 10 s (bass) to 3 s (treble) | `measure.py`: tuning, B, string losses, two-stage decay (`decay`) |
 | `damper` | 346.9–429.9 | Every 3rd key, released after 1 s | `measure.py`: dampers |
-| `velocity` | 429.9–621.9 | 8 keys (C1…A7) × velocities 16…127 | `refcompare.py`: velocity curve, hammers |
+| `velocity` | 429.9–621.9 | 8 keys (C1…A7) × velocities 16…127 | `measure.py hammers`: hammers, velocity curve; `refcompare.py`: intonation |
 | `repetition` | 621.9–634.3 | C4 repeated every 0.5…0.08 s | listening check of the action |
 | `pedal` | 634.3–652.3 | Pedalled chord with free decay; the same chord with and without una corda | listening check, `free_decay` |
 | `music` | 652.3–697.2 | Original chorale, scales, arpeggios, final ff chord | `refcompare.py`: tone colour, microphones |
@@ -220,7 +234,19 @@ Recording rules:
 Then, in this order:
 
 ```bash
-python3 tools/python/measure.py fit calibration/calibration_manifest.csv --audio take.wav --offset auto --sections ring,damper --out grand.json
+python3 tools/python/measure.py fit calibration/calibration_manifest.csv --audio take.wav --offset auto --sections ring,damper --out strings.json
+```
+
+```bash
+python3 tools/python/measure.py decay calibration/calibration_manifest.csv --audio take.wav --offset auto --instrument strings.json --out decay.json
+```
+
+```bash
+python3 tools/python/measure.py fit calibration/calibration_manifest.csv --audio take.wav --offset auto --sections ring,damper --instrument decay.json --fields t60At4k,damperT60 --iterations 2 --out strings2.json
+```
+
+```bash
+python3 tools/python/measure.py hammers calibration/calibration_manifest.csv --audio take.wav --offset auto --instrument strings2.json --out grand.json
 ```
 
 ```bash
@@ -228,10 +254,10 @@ python3 tools/python/refcompare.py --instrument grand.json tune --ref take.wav -
 ```
 
 ```bash
-python3 tools/python/refcompare.py --instrument grand.json tune --ref take.wav --midi calibration/calibration.mid --start 429.9 --end 621.9 --config tools/python/tune_dry_instrument.json --out hammers.json
+python3 tools/python/refcompare.py --instrument grand.json tune --ref take.wav --midi calibration/calibration.mid --start 429.9 --end 621.9 --config tools/python/tune_dry_instrument.json --out inton.json
 ```
 
-`--offset auto` finds the first sync note in the take and corrects all manifest times by the measured offset and drift (printed as `sync: recording lags the MIDI by … ms, clock ratio …`). After syncing, onsets are searched only within ±30 ms of the expected time, so a soft attack cannot be mistaken for the previous note's tail. Copy `mic_distance` and `board_level` from `mic.json` into `fixed` of `tune_dry_instrument.json` before the third step. With `--start`, refcompare renders only from 3 s before the window (pedals and held keys carried over), so a step costs the window length, not the whole file.
+`--offset auto` finds the first sync note in the take and corrects all manifest times by the measured offset and drift (printed as `sync: recording lags the MIDI by … ms, clock ratio …`). After syncing, onsets are searched only within ±30 ms of the expected time, so a soft attack cannot be mistaken for the previous note's tail. `decay` changes the bridge and string losses that also set the high partials' decay, so the second `fit` corrects `t60At4k` and `damperT60` on top. `hammers` prints the `vel_curve` to use with `grand.json`; put it into `fixed` of both refcompare configs. Copy `mic_distance` and `board_level` from `mic.json` into `fixed` of `tune_dry_instrument.json` before the last step. With `--start`, refcompare renders only from 3 s before the window (pedals and held keys carried over), so a step costs the window length, not the whole file.
 
 Check on a stand-in take (this engine's own render, delayed by 237 ms, 30 ppm clock drift, 44.1 kHz, 16 bit, noise at −80 dB): the sync finds +237.2 ms and +31 ppm. Onsets land within 1.4 ms (median) of their expected times; the largest deviations, 16–25 ms, are the slow soft attacks at velocity 16. One `fit` iteration returns corrections of 0.99–1.02 and a pitch offset of −0.05 cents. refcompare on the velocity and music windows reports all features within 1 % and a cost of 0.3–0.5 (the remainder is LTAS above 5 kHz, where the stand-in's noise sits).
 
@@ -239,21 +265,22 @@ Both tools ignore what the recording's noise floor hides: third-octave bands les
 
 ## Validation (tests/test_main.cpp)
 
-`aether-tests` runs these checks (207 in total). All pass on x86-64. Physics tests run with the room and the action noises off.
+`aether-tests` runs these checks (215 in total). All pass on x86-64. Physics tests run with the room and the action noises off.
 
 | Test | Criterion | Result |
 | --- | --- | --- |
 | partials | Stiff-string law, n ≤ 20 and f ≤ 8 kHz, < 1 cent. Rendered for 10 keys from A0 to C7; dispersion fit error checked for every waveguide key. | Worst rendered: 0.38 cent. Worst fit RMS: 0.79 cent (key 50). |
 | decay | T60 of the fundamental within ±10 % of the design value | within ±5 % |
 | hammer | Contact time falls and spectral centroid rises with velocity (bass and mid) | monotone |
-| unison | Two-stage decay with bridge coupling | C4: 15.4 dB/s early, 3.4 dB/s late |
+| unison | Two-stage decay with bridge coupling | C4: 14.0 dB/s early, 4.9 dB/s late |
+| polarisation | Unisons in tune (Chorus Width 0), C3 and F6. With one plane the note decays in one stage. With the second plane (`hHammer` 0.5, `hProjection` 0.3) the late decay is at least 1.5× slower than the early one, and slower than with one plane. Zero coupling and zero hammer share are bit-identical to one plane. | C3: early/late 8.5/8.5 → 7.7/4.9 dB/s; F6: 32.8/33.3 → 27.2/16.5 dB/s |
 | sympathetic | Silently held C3 rings when C4 is struck | +265 dB vs. damped |
 | passivity | Pedal down, 8 s of random notes, then free decay. Energy must fall with no watchdog resets. `--long` runs 600 s. | passes |
 | determinism | Two renders are bit identical | passes |
 | realtime | No heap allocation inside `process()` (global operator new is counted) | 0 |
 | state | JSON round trip, coefficient hand-over | passes |
-| subblock | Hybrid bus at 8 and 16 samples against sample-exact coupling: error < −20 dB, f1 < 0.1 cent, decay < 1 %, sympathetic energy < 0.5 dB | 8: −34.0 dB, 16: −22.8 dB |
-| output | ORTF 1.5 → 6 m loses 8–16 dB; closed lid quieter and darker; measured T60 within 0.8–1.25× nominal; room-off tail < −20 dB; no click on lid change | −14.8 dB; −7.9 dB; 1.15 s / 3.24 s for 1 s / 3 s |
+| subblock | Hybrid bus at 8 and 16 samples against sample-exact coupling: error < −20 dB, f1 < 0.1 cent, decay < 1 %, sympathetic energy < 0.5 dB | 8: −33.4 dB, 16: −22.2 dB |
+| output | ORTF 1.5 → 6 m loses 8–16 dB; closed lid quieter and darker; measured T60 within 0.8–1.25× nominal; room-off tail < −20 dB; no click on lid change | −14.9 dB; −7.9 dB; 1.15 s / 3.24 s for 1 s / 3 s |
 | noise | Each noise relative to a forte C4 (parameter at 1.0): key + key bed, back check, damper landing, pedal press and release, damper lift with held keys. A pedal without noise is exactly silent. | −31, −36, −39, −28 / −50, −30 dB |
 | midi | Standard MIDI File reader: tempo map across tracks, running status, velocity-0 note-off, pedal CC, garbage rejected | passes |
 | instrument | Override file: scale/set/add curves, log interpolation, B targets to 1e-6, tuning offset reaches the designed strings (10.000 c), 9 malformed documents rejected without side effects | passes |
@@ -263,15 +290,25 @@ Both tools ignore what the recording's noise floor hides: third-octave bands les
 
 Measured with `aether-bench` on the development container: shared Intel Xeon at 2.3 GHz, 48 kHz, 128-frame blocks, one thread. These are not uConsole numbers. Per the plan, the CM4 gate counts only when measured on the device.
 
+Two string planes (the default):
+
 | Quality | Typical (% of one core) | Worst case (% of one core) | Worst case, ns per sample |
 | --- | --- | --- | --- |
-| Eco | 7.8 | 14.1 | 2930 |
-| Standard | 7.6 | 16.3 | 3390 |
-| High | 8.6 | 20.8 | 4340 |
+| Eco | 16.0 | 34.7 | 7230 |
+| Standard | 16.9 | 38.5 | 8030 |
+| High | 18.3 | 54.3 | 11320 |
 
-Numbers include the full output chain (room on), duplex and action noises. The output chain costs about 200 ns per sample even when idle; duplex and noises add roughly 10 % in the typical scenario.
+One plane (`aether-bench --one-plane`), same session:
 
-The worst case at Standard is about 7.8k cycles per sample (the plan estimated 17.6k). The Cortex-A72 typically needs 2–3× as many cycles. Expected Standard worst case on the CM4 at 1.5 GHz: 50–75 % of one core, about 15–20 % of the 4-core budget. This is an estimate, not a measurement.
+| Quality | Typical (% of one core) | Worst case (% of one core) | Worst case, ns per sample |
+| --- | --- | --- | --- |
+| Eco | 10.7 | 20.0 | 4170 |
+| Standard | 10.4 | 24.9 | 5200 |
+| High | 12.6 | 29.4 | 6120 |
+
+Means of two runs. Numbers include the full output chain (room on), duplex and action noises. The output chain costs about 200 ns per sample even when idle; duplex and noises add roughly 10 % in the typical scenario. The container ran about 25 % slower in this session than in earlier ones (the one-plane engine measured 7.6 % typical then). Interleaved runs of the previous version and the one-plane engine agree within noise (Standard typical 9.7–9.9 % both), so the second plane costs nothing when it is off and about 1.7× when it is on.
+
+The worst case at Standard is about 18.5k cycles per sample with two planes and 11–12k with one (the plan estimated 17.6k). The Cortex-A72 typically needs 2–3× as many cycles. Scaled from the earlier, quieter one-plane measurement (7.8k cycles), the Standard worst case on the CM4 at 1.5 GHz is 85–130 % of one core with two planes (50–75 % with one). The worst case therefore needs worker threads or a cheaper horizontal plane on the device. This is an estimate, not a measurement.
 
 Max block times on the container sometimes exceed 100 %. Those spikes come from the VM scheduler: they occur at random times, even in the idle scenario. p99 stays below 32 %.
 
@@ -280,6 +317,7 @@ Max block times on the container sometimes exceed 100 %. Those spikes come from 
 - **Dispersion uses biquad allpasses, not first-order cascades.** A cascade of identical first-order allpasses cannot match stiff-string group delay to within 1 cent over 20 partials; in the bass it was off by about 30 cents. Instead, 2–8 second-order sections (pole radius ≤ 0.99) are fitted by Levenberg-Marquardt, directly on the cents error of the full loop. The fit includes the integer delay and the Thiran coefficient that the loop will actually use. Seeded restarts keep the design deterministic. A fit worse than 0.3 cent gets more restarts.
 - **Design time.** A cold design of all 88 keys takes about 2.7 s on x86, likely 6–10 s on the CM4. The plugin designs on a control thread and outputs silence until the first set is ready. Later parameter changes reuse a process-wide memo and per-engine warm starts. Rebuild parameters are tuning, intonation, strike point, chorus width, stretch, string length and quality.
 - **Bridge bus.** Strings are processed one sub-block at a time (default 8 samples), so they cannot see each other's forces inside it. At the start of each sub-block the engine predicts the board's zero-input response for the whole sub-block exactly from the modal state. The strings see that prediction plus the in-block residual (actual minus predicted) of the previous sub-block. Pure prediction drops the board's reaction to the current forces: it loses damping and is unstable from 16 samples on. A plain delay doubles the phase error. The hybrid keeps the passivity of the delay and the accuracy of the prediction. Stability still needs passive string terminations (|loss filter| < 1) and a passive board admittance; the passivity test exercises this. `EngineOptions::busMode` selects delayed (0), predicted (1) or hybrid (2, default).
+- **Second polarisation.** Each string has a second, horizontal waveguide (or mode set) with its own delay line, Thiran coefficient and dispersion, detuned by `hDetuneCents`. At the bridge the two planes meet the board through one junction per chorus. The vertical termination moves with `u = yR·Fv + vb`: the bridge's resistive admittance `yR = 1/bridgeImpedance` plus the board velocity `vb`. The horizontal one moves with `vH = κ·vb + yH·Fh`, where `yH = 1/(hBridgeRatio·bridgeImpedance)` and κ = `hProjection`. The board receives `Fv + κ·Fh`. The coupling is reciprocal (κ both ways), so the junction stays passive. The hammer drives the horizontal plane with the share `hHammer` of its force, at the same contact point. An earlier version projected the horizontal plane onto the vertical bridge resistance (rank 1). Its slow mode then exerted no vertical force at all, and no aftersound was audible. `EngineOptions::horizontal = false` (or `aether-bench --one-plane`) removes the plane; with κ = 0 and `hHammer` = 0 the output is bit-identical to one plane.
 - **Output chain.** Each board zone radiates its low band from the plate modes (weighted per zone by mode shape and parity efficiency) and its high band from a resonator bank with fixed log-spaced poles. Bank sections have a home position on the board (Gaussian over the zones) and random signs, so the zones decorrelate above a few hundred Hz. Every source reaches every microphone on up to 3 paths: direct, lid (or rim diffraction and transmission when closed) and floor. Path gains include distance, mic pattern and a one-pole air/lid low-pass; delays use 3rd-order Lagrange interpolation, with the common delay removed (latency 0). The room adds 5 first-order wall images per mic from an omni room feed, then a Jot FDN with Hadamard mixing and first-order absorption. Its level comes from the diffuse-field ratio 16πT/(0.161V) times a pattern factor; the design simulates the FDN impulse response once to calibrate it.
 - **Duplex.** The rear segment between bridge and hitch pin is a 2-mode resonator per key with the string's tension and mass per length. Its physical reaction on the bridge (bridge share, gain = Duplex) is small: −54 dB at full setting. Real duplexes are louder because the bridge pin passes string motion across, which a point junction omits. A radiation-only share (28 × Duplex) goes to the high-band bank and not into the bus, so it cannot destabilise the coupling. The duplex is driven by the string's own share of the bridge velocity. Driving it with the board share made it radiate the sub-block bus error of every sympathetic string (error at D = 8 rose to −25 dB).
 - **Action noises.** A 32-voice pool of short noise bursts through fixed resonators: key bed (190/450/1100 Hz), back check (310/760/1800 Hz), pedal thump (70/140/260 Hz), finger (band-pass 2.5 kHz) and rumble (LP 110 Hz). Key, key bed and back check excite the case. Pedal thump and rumble push the board. Damper noises act on the strings: a 1.5 ms half-sine kick when a damper lifts (pedal lifts are staggered 2–15 ms across the keys, skipped at Eco) and friction noise proportional to the string velocity while it lands. The back-check trigger is sample-accurate, counted from the hammer release. At default settings (0.5) key noise sits about 37 dB below a forte C4.
@@ -290,9 +328,9 @@ Max block times on the container sometimes exceed 100 %. Those spikes come from 
 ## Open items
 
 1. Benchmark gate on the uConsole itself, including thermals, plus 10 minutes in Phosphor with xrun and allocation counters.
-2. Treble hammers. From about C5 up, the spectral centroid barely grows with velocity (ff/pp ratio ≈ 1.0 at key 75). The dynamic range of the fundamental grows steeply towards the treble: from velocity 32 to 127 it rises by 20 dB at C4, 42 dB at C6, 69 dB at C7 and 66 dB at A7, so soft top-octave notes are nearly silent. Likely cause: contact times of 0.5–1.5 ms at the top (estimated from mass, stiffness and hammer speed), longer than the string period, together with a minimum hammer speed of 0.3 m/s. The velocity section of the calibration recording measures the target directly; this is M5 calibration step 3.
-3. Calibration against recordings: the tools exist (`refcompare.py`, `measure.py`), no reference has been fitted yet. Still from literature values: hammers, soundboard, action noise spectra and levels, duplex level, case modes, high-band envelope, microphone presets. A hammer fit on attack spectra with simulation in the loop is the next tool.
-4. Optional worker threads per string group (single-threaded by default).
+2. Hammer parameters. `measure.py hammers` matches the reference take's level growth over velocity within 1–3 dB per step at all 8 keys of the velocity section, the top octave included (A7: 31 dB from velocity 16 to 127 in the reference, 33 dB in the render). Stiffness and felt exponent trade off, though: the stiffness factors run into the search bounds (×0.25 at C3, ×32 at A7). The fit needs a regularisation or a parametrisation with fewer degrees of freedom (exponent only, stiffness from felt data).
+3. Calibration against the reference take. Fitted: tuning, B, string losses, dampers, strike point (`fit`); two-stage decay of the fundamental (`decay`, RMS envelope error per key, median: 0.9 dB A0–B2, 2.1 dB C3–B4, 4.9 dB C5–B6, 4.2 dB C7–C8); hammers and velocity curve (`hammers`). The treble's remaining decay error is mostly the beat pattern of the unisons, which `unisonCents` per key might capture. Not fitted yet: microphones (`tune_dry_mic.json`), soundboard, action noise spectra and levels, duplex level, case modes, high-band envelope.
+4. Optional worker threads per string group (single-threaded by default). With two string planes the worst case likely exceeds one CM4 core (see [Performance](#performance)). Cheaper options: modal horizontal planes with fewer modes, or the horizontal plane only where the aftersound is audible.
 5. Phosphor host fix: check the program-change flag before the hidden-parameter filter, so MIDI program change reaches DPF's program parameter.
 6. The CLAP descriptor has no version string (a DPF TODO).
 

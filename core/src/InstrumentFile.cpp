@@ -183,6 +183,10 @@ const std::vector<std::pair<std::string, KeyField>>& keyFields() {
         {"duplexRatio", [](KeySpec& k) -> double& { return k.duplexRatio; }},
         {"duplexT60", [](KeySpec& k) -> double& { return k.duplexT60; }},
         {"tuneCents", [](KeySpec& k) -> double& { return k.tuneCents; }},
+        {"hProjection", [](KeySpec& k) -> double& { return k.hProjection; }},
+        {"hBridgeRatio", [](KeySpec& k) -> double& { return k.hBridgeRatio; }},
+        {"hHammer", [](KeySpec& k) -> double& { return k.hHammer; }},
+        {"hDetuneCents", [](KeySpec& k) -> double& { return k.hDetuneCents; }},
         {"hammer.mass", [](KeySpec& k) -> double& { return k.hammer.mass; }},
         {"hammer.forceAt1mm", [](KeySpec& k) -> double& { return k.hammer.forceAt1mm; }},
         {"hammer.p", [](KeySpec& k) -> double& { return k.hammer.p; }},
@@ -192,7 +196,10 @@ const std::vector<std::pair<std::string, KeyField>>& keyFields() {
     return f;
 }
 
-bool positiveField(const std::string& n) { return n != "tuneCents" && n != "unisonCents" && n != "duplexRatio"; }
+bool positiveField(const std::string& n) {
+    return n != "tuneCents" && n != "unisonCents" && n != "duplexRatio" && n != "hProjection" && n != "hHammer" &&
+           n != "hDetuneCents";
+}
 
 // Core diameter that gives inharmonicity B at the nominal pitch (B grows
 // monotonically with the core diameter for plain and wound strings).

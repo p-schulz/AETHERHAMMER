@@ -525,20 +525,28 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
                 s.weight = w[i];
                 sumZ += ph.Z;
                 Nmin = std::min(Nmin, N);
+                // horizontal plane: same string, its own pitch offset
+                const double fh = fi * std::pow(2.0, ks.hDetuneCents / 1200.0);
+                const double wh = 2 * kPi * fh / fs;
+                double Ph = phaseDelayOnePole(la1, wh);
+                for (int j = 0; j < fit.M; ++j) Ph += phaseDelayAllpass2(fit.r[j], fit.th[j], wh);
+                const double Rh = fs / fh - Ph;
+                int Nh = std::clamp(int(std::floor(Rh - 0.5)), minN, cap - 1);
+                WaveguideString& sh = kc.wgH[i];
+                sh = s;
+                sh.N = Nh;
+                sh.thiranA = float(solveThiranA(Rh - Nh, wh));
+                Nmin = std::min(Nmin, Nh);
             }
             kc.tapNear = std::max(1, Nmin / 2 - D2 / 2);
             kc.tapFar = std::min(kc.tapNear + D2, Nmin - 1);
         } else {
             kc.damperSigma = float(kLn1000 / d.keys[k].damperT60);
             kc.dispM = 0;
-            for (int i = 0; i < ns; ++i) {
-                const double fi = fKey * std::pow(2.0, det[i] / 1200.0);
-                kc.f0[i] = float(fi);
+            auto modeSet = [&](double fi, float weight, ModalString& m) {
                 const StringPhysics ph = deriveString(ks, fi, p.lengthScale);
-                ModalString& m = kc.modal[i];
-                m.weight = w[i];
+                m.weight = weight;
                 m.Z = float(ph.Z);
-                sumZ += ph.Z;
                 const double T = 1.0 / fs;
                 int nm = 0;
                 for (int n = 1; n <= kMaxStringModes; ++n) {
@@ -562,9 +570,26 @@ void designAll(const InstrumentDesc& d, const DesignParams& p, CoeffSet& out, De
                     ++nm;
                 }
                 m.numModes = nm;
+                return ph.Z;
+            };
+            for (int i = 0; i < ns; ++i) {
+                const double fi = fKey * std::pow(2.0, det[i] / 1200.0);
+                kc.f0[i] = float(fi);
+                sumZ += modeSet(fi, w[i], kc.modal[i]);
+                modeSet(fi * std::pow(2.0, ks.hDetuneCents / 1200.0), w[i], kc.modalH[i]);
             }
         }
         kc.sumZ = float(sumZ);
+
+        // Horizontal polarisation: own horizontal give yH, board coupling
+        // through bridge rocking (see KeyCoeffs).
+        const double kap = clampd(ks.hProjection, 0.0, 1.0);
+        const double hh = std::max(0.0, ks.hHammer);
+        kc.hOn = p.horizontal && (kap > 0 || hh > 0);
+        kc.hKappa = kc.hOn ? float(kap) : 0.0f;
+        kc.hHammer = kc.hOn ? float(hh) : 0.0f;
+        kc.hYR = (kc.hOn && !p.rigidBridge) ? float(1.0 / (std::max(ks.hBridgeRatio, 0.1) * ks.bridgeImpedance)) : 0.0f;
+        kc.hDH = float(1.0 / (1.0 + double(kc.hYR) * sumZ));
 
         // Rear duplex segment (same tension and mass per length as the string).
         kc.duplex = DuplexCoeffs{};

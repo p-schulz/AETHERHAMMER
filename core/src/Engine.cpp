@@ -77,6 +77,7 @@ DesignParams Engine::designParamsFromCurrent() const {
     p.intonation[2] = getParam(ParamId::IntonationTreble);
     p.modalFromKey = opt_.modalFromKey;
     p.rigidBridge = opt_.rigidBridge;
+    p.horizontal = opt_.horizontal;
     p.lid = int(getParam(ParamId::Lid));
     p.micPreset = int(getParam(ParamId::MicPreset));
     p.micDistance = getParam(ParamId::MicDistance);
@@ -97,10 +98,12 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
     controlSlot_ = 1;
     middleSlot_.store(2);
 
-    // One contiguous arena for all waveguide loops.
+    // One contiguous arena for all waveguide loops (both planes).
+    const size_t planes = opt_.horizontal ? 2 : 1;
     size_t total = 0;
     for (int k = 0; k < opt_.modalFromKey; ++k)
-        total += size_t(waveguideCapacity(fs_, k)) * size_t(std::clamp(desc_.keys[k].numStrings, 1, kMaxStringsPerKey));
+        total += planes * size_t(waveguideCapacity(fs_, k)) *
+                 size_t(std::clamp(desc_.keys[k].numStrings, 1, kMaxStringsPerKey));
     arena_.assign(total, 0.0f);
     size_t off = 0;
     for (int k = 0; k < kNumKeys; ++k) {
@@ -112,6 +115,10 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
                 c.buf[i] = arena_.data() + off;
                 c.cap[i] = cap;
                 off += size_t(cap);
+                if (planes == 2) {
+                    c.bufH[i] = arena_.data() + off;
+                    off += size_t(cap);
+                }
             }
         }
     }
@@ -136,13 +143,16 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
 void Engine::reset() {
     for (int k = 0; k < kNumKeys; ++k) {
         Chorus& c = chorus_[k];
-        for (int i = 0; i < kMaxStringsPerKey; ++i)
+        for (int i = 0; i < kMaxStringsPerKey; ++i) {
             if (c.buf[i]) std::fill(c.buf[i], c.buf[i] + c.cap[i], 0.0f);
+            if (c.bufH[i]) std::fill(c.bufH[i], c.bufH[i] + c.cap[i], 0.0f);
+        }
         float* bufs[kMaxStringsPerKey];
+        float* bufsH[kMaxStringsPerKey];
         int caps[kMaxStringsPerKey];
-        for (int i = 0; i < kMaxStringsPerKey; ++i) { bufs[i] = c.buf[i]; caps[i] = c.cap[i]; }
+        for (int i = 0; i < kMaxStringsPerKey; ++i) { bufs[i] = c.buf[i]; bufsH[i] = c.bufH[i]; caps[i] = c.cap[i]; }
         c = Chorus{};
-        for (int i = 0; i < kMaxStringsPerKey; ++i) { c.buf[i] = bufs[i]; c.cap[i] = caps[i]; }
+        for (int i = 0; i < kMaxStringsPerKey; ++i) { c.buf[i] = bufs[i]; c.bufH[i] = bufsH[i]; c.cap[i] = caps[i]; }
     }
     numAwake_ = 0;
     std::memset(boardS1_, 0, sizeof boardS1_);
@@ -263,12 +273,18 @@ void Engine::sleep(int key) {
     Chorus& c = chorus_[key];
     for (int i = 0; i < kMaxStringsPerKey; ++i) {
         if (c.buf[i]) std::fill(c.buf[i], c.buf[i] + c.cap[i], 0.0f);
+        if (c.bufH[i]) std::fill(c.bufH[i], c.bufH[i] + c.cap[i], 0.0f);
         c.thX1[i] = c.thY1[i] = c.lossY1[i] = 0;
+        c.thX1H[i] = c.thY1H[i] = c.lossY1H[i] = 0;
         std::fill(std::begin(c.disp[i]), std::end(c.disp[i]), 0.0f);
+        std::fill(std::begin(c.dispH[i]), std::end(c.dispH[i]), 0.0f);
         std::fill(std::begin(c.q1[i]), std::end(c.q1[i]), 0.0f);
         std::fill(std::begin(c.q2[i]), std::end(c.q2[i]), 0.0f);
+        std::fill(std::begin(c.q1H[i]), std::end(c.q1H[i]), 0.0f);
+        std::fill(std::begin(c.q2H[i]), std::end(c.q2H[i]), 0.0f);
     }
     c.vJ1 = c.vJ2 = c.Fh1 = 0;
+    c.vH1 = c.vH2 = c.FhH1 = 0;
     for (int j = 0; j < kDuplexModes; ++j) c.dq1[j] = c.dq2[j] = 0;
     c.dv1 = c.dv2 = 0;
     c.energy = 0;
@@ -449,6 +465,35 @@ float Engine::readVb(int zone, int age) const {
     return vbRing_[zone][(vbPos_ - age) & (kVbRing - 1)];
 }
 
+namespace {
+// One waveguide loop up to the bridge: delay read, fractional delay, loss
+// (incl. damper), dispersion. Returns the incoming velocity wave.
+inline float loopToBridge(const float* buf, int w, int cap, const WaveguideString& ws, float b0, float& thX1,
+                          float& thY1, float& lossY1, float* st, int M, const float* da1, const float* da2) {
+    int r = w - ws.N;
+    if (r < 0) r += cap;
+    const float x = buf[r];
+    float y = ws.thiranA * (x - thY1) + thX1;   // fractional delay (Thiran)
+    thX1 = x;
+    thY1 = y;
+    y = b0 * y - ws.lossA1 * lossY1;            // frequency dependent loss (+ damper)
+    lossY1 = y;
+    // dispersion: cascade of second-order allpasses (DF-I, states shared
+    // between sections: st[2m], st[2m+1] = x[n-1], x[n-2] of section m)
+    for (int m = 0; m < M; ++m) {
+        const float x1 = st[2 * m], x2 = st[2 * m + 1];
+        const float y1 = st[2 * m + 2], y2 = st[2 * m + 3];
+        const float o = da2[m] * (y - y2) + da1[m] * (x1 - y1) + x2;
+        st[2 * m + 1] = x1;
+        st[2 * m] = y;
+        y = o;
+    }
+    st[2 * M + 1] = st[2 * M];
+    st[2 * M] = y;
+    return -y;
+}
+} // namespace
+
 void Engine::processWaveguide(int key, int n, float sympGain, const float* extF, float duplexBridge,
                               float duplexRad) {
     const KeyCoeffs& kc = cs_->keys[key];
@@ -460,7 +505,11 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
     const float gd = std::exp(c.damper * kc.lnDamperPerLoop);
     const float yR = kc.yR;
     const float sumZ = kc.sumZ;
+    const bool hOn = kc.hOn && c.bufH[0] != nullptr;
+    const float kap = hOn ? kc.hKappa : 0.0f;
+    const float yH = kc.hYR, dH = kc.hDH;
     const float denom = 1.0f / (1.0f + yR * sumZ);
+    const float hHam = hOn ? kc.hHammer : 0.0f;
     const int zone = kc.zone;
     const int D = opt_.subBlock;
     float* zf = zoneF_[zone];
@@ -478,43 +527,39 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
             compliance += double(kc.wg[i].weight) * kc.wg[i].weight * kc.wg[i].inv2Z / fs_;
 
     for (int s = 0; s < n; ++s) {
-        float vplus[kMaxStringsPerKey];
-        float s2Zv = 0;
+        float vplus[kMaxStringsPerKey], hplus[kMaxStringsPerKey];
+        float s2Zv = 0, s2Zh = 0;
         for (int i = 0; i < ns; ++i) {
-            const WaveguideString& ws = kc.wg[i];
-            int r = c.w[i] - ws.N;
-            if (r < 0) r += c.cap[i];
-            const float x = c.buf[i][r];
-            // fractional delay (Thiran)
-            float y = ws.thiranA * (x - c.thY1[i]) + c.thX1[i];
-            c.thX1[i] = x;
-            c.thY1[i] = y;
-            // frequency dependent loss (+ damper)
-            y = b0[i] * y - ws.lossA1 * c.lossY1[i];
-            c.lossY1[i] = y;
-            // dispersion: cascade of second-order allpasses (DF-I, states shared
-            // between sections: st[2m], st[2m+1] = x[n-1], x[n-2] of section m)
-            float* st = c.disp[i];
-            for (int m = 0; m < M; ++m) {
-                const float x1 = st[2 * m], x2 = st[2 * m + 1];
-                const float y1 = st[2 * m + 2], y2 = st[2 * m + 3];
-                const float o = da2[m] * (y - y2) + da1[m] * (x1 - y1) + x2;
-                st[2 * m + 1] = x1;
-                st[2 * m] = y;
-                y = o;
-            }
-            st[2 * M + 1] = st[2 * M];
-            st[2 * M] = y;
-            vplus[i] = -y;
+            vplus[i] = loopToBridge(c.buf[i], c.w[i], c.cap[i], kc.wg[i], b0[i], c.thX1[i], c.thY1[i], c.lossY1[i],
+                                    c.disp[i], M, da1, da2);
             s2Zv += twoZ[i] * vplus[i];
         }
+        if (hOn) {
+            for (int i = 0; i < ns; ++i) {
+                hplus[i] = loopToBridge(c.bufH[i], c.wH[i], c.cap[i], kc.wgH[i], b0[i], c.thX1H[i], c.thY1H[i],
+                                        c.lossY1H[i], c.dispH[i], M, da1, da2);
+                s2Zh += twoZ[i] * hplus[i];
+            }
+        }
         // Bridge junction: all strings of the chorus meet one node with a
-        // resistive admittance plus the (delayed) soundboard velocity.
+        // resistive admittance plus the (delayed) soundboard velocity; the
+        // horizontal plane meets its own horizontal give and the board
+        // through bridge rocking (see KeyCoeffs).
         const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
-        const float vJ = (yR * s2Zv + vb) * denom;
-        zf[s] += s2Zv - sumZ * vJ;
+        const float uStr = yR * s2Zv * denom;   // string share of the termination velocity
+        const float vJ = uStr + vb * denom;
+        float Fv = s2Zv - sumZ * vJ;
+        if (hOn) {
+            const float vH = (kap * vb + yH * s2Zh) * dH;
+            Fv += kap * (s2Zh - sumZ * vH);
+            for (int i = 0; i < ns; ++i) {
+                c.bufH[i][c.wH[i]] = vH - hplus[i];
+                eAcc += hplus[i] * hplus[i];
+            }
+        }
+        zf[s] += Fv;
         if (dpx.numModes) {
-            const float fd = duplexStep(c, dpx, yR * s2Zv * denom);
+            const float fd = duplexStep(c, dpx, uStr);
             zf[s] += duplexBridge * fd;
             zr[s] += duplexRad * fd;
         }
@@ -539,6 +584,16 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
                 if (h.released && h.releaseAt < 0) h.releaseAt = s;
                 h.ys = ysPred + compliance * F;
                 if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = float(F);
+                // the felt also pushes the string sideways a little
+                if (hOn && F != 0.0) {
+                    for (int i = 0; i < ns; ++i) {
+                        int a1 = c.wH[i] - kc.tapNear; if (a1 < 0) a1 += c.cap[i];
+                        int a2 = c.wH[i] - kc.tapFar;  if (a2 < 0) a2 += c.cap[i];
+                        const float inj = float(hHam * kc.wg[i].weight * F * kc.wg[i].inv2Z);
+                        c.bufH[i][a1] += inj;
+                        c.bufH[i][a2] -= inj;
+                    }
+                }
             }
             if (extF) F += extF[s]; // damper kick / friction act near the strike point
             if (F != 0.0) {
@@ -549,8 +604,10 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
                 }
             }
         }
-        for (int i = 0; i < ns; ++i)
+        for (int i = 0; i < ns; ++i) {
             if (++c.w[i] == c.cap[i]) c.w[i] = 0;
+            if (++c.wH[i] == c.cap[i]) c.wH[i] = 0;
+        }
     }
     const float alpha = 1.0f - std::exp(-float(n) / float(0.02 * fs_));
     c.energy += alpha * (eAcc / float(n * ns) - c.energy);
@@ -561,6 +618,10 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
     Chorus& c = chorus_[key];
     const int ns = kc.numStrings;
     const float yR = kc.yR;
+    const bool hOn = kc.hOn;
+    const float kap = hOn ? kc.hKappa : 0.0f;
+    const float yH = kc.hYR;
+    const float hHam = hOn ? kc.hHammer : 0.0f;
     const int zone = kc.zone;
     const int D = opt_.subBlock;
     float* zf = zoneF_[zone];
@@ -575,6 +636,14 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
                 const float r = m.r[j] * extra;
                 c.a1e[i][j] = m.twoCos[j] * r;
                 c.a2e[i][j] = -r * r;
+            }
+            if (hOn) {
+                const ModalString& mh = kc.modalH[i];
+                for (int j = 0; j < mh.numModes; ++j) {
+                    const float r = mh.r[j] * extra;
+                    c.a1eH[i][j] = mh.twoCos[j] * r;
+                    c.a2eH[i][j] = -r * r;
+                }
             }
         }
         c.modalDamperApplied = c.damper;
@@ -622,6 +691,7 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
             if (h.released && h.releaseAt < 0) h.releaseAt = s;
             if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = F;
         }
+        const float Fhammer = F;
         if (extF) F += extF[s];
         // 3) correction, bridge force, state shift
         float FbSum = 0;
@@ -640,13 +710,41 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
             }
             FbSum += fb;
         }
+        // horizontal plane: explicit (it does not touch the hammer contact)
+        float FbH = 0;
+        if (hOn) {
+            for (int i = 0; i < ns; ++i) {
+                const ModalString& m = kc.modalH[i];
+                const float Fi = 0.5f * m.weight * hHam * (Fhammer + c.FhH1);
+                float* q1 = c.q1H[i];
+                float* q2 = c.q2H[i];
+                const float* a1 = c.a1eH[i];
+                const float* a2 = c.a2eH[i];
+                float fb = 0;
+                for (int j = 0; j < m.numModes; ++j) {
+                    const float q = a1[j] * q1[j] + a2[j] * q2[j] + m.bF[j] * Fi + m.bv1[j] * c.vH1 + m.bv2[j] * c.vH2;
+                    q2[j] = q1[j];
+                    q1[j] = q;
+                    fb += m.cB[j] * q;
+                }
+                FbH += fb;
+            }
+            c.FhH1 = Fhammer;
+        }
         const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = yR * FbSum + vb;
-        zf[s] += FbSum;
+        zf[s] += FbSum + kap * FbH;
         if (kc.duplex.numModes) {
             const float fd = duplexStep(c, kc.duplex, yR * FbSum);
             zf[s] += duplexBridge * fd;
             zr[s] += duplexRad * fd;
+        }
+        if (hOn) {
+            const float vH = kap * vb + yH * FbH;
+            c.vH2 = c.vH1;
+            c.vH1 = vH;
+            const float v = FbH * inv2Z;
+            eAcc += v * v;
         }
         c.vJ2 = c.vJ1;
         c.vJ1 = vJ;

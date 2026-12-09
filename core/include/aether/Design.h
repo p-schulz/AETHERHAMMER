@@ -81,6 +81,18 @@ struct KeyCoeffs {
     // hammer
     HammerCoeffs hammer;
     DuplexCoeffs duplex;
+    // horizontal polarisation: a second loop (waveguide) or mode set (modal)
+    // per string. Bridge junction (string forces Fv, Fh on the bridge,
+    // termination velocities u, vH, soundboard velocity vb):
+    //   u = yR Fv + vb,   vH = hKappa vb + hYR Fh,   board force Fv + hKappa Fh
+    // Passive: the board sees the force it returns its velocity to.
+    bool  hOn = false;
+    float hKappa = 0;                 // bridge rocking (board coupling of the horizontal plane)
+    float hYR = 0;                    // own horizontal admittance
+    float hHammer = 0;                // share of the hammer force
+    float hDH = 1;                    // waveguide junction: 1 / (1 + hYR sumZ)
+    WaveguideString wgH[kMaxStringsPerKey];   // delay and fractional delay; loss and Z as wg
+    ModalString modalH[kMaxStringsPerKey];
 };
 
 struct BoardCoeffs {
@@ -106,6 +118,7 @@ struct DesignParams {
     double intonation[3] = {0, 0, 0}; // bass, mid, treble
     int    modalFromKey = 64;          // keys >= this use modal strings
     bool   rigidBridge = false;        // test mode: no bridge coupling at all
+    bool   horizontal = true;          // second polarisation (false: vertical plane only)
     // radiation, microphones, room
     int    lid = 2;
     int    micPreset = 2;
