@@ -1,0 +1,57 @@
+{
+ "midi": "calibration.mid",
+ "audio": "calibration.wav",
+ "sync": 1.0,
+ "sync_end": 697.1509574468082,
+ "length": 700.151,
+ "sections": [
+  {
+   "name": "sync",
+   "start": 1.0,
+   "end": 3.0,
+   "about": "staccato C5 for the offset"
+  },
+  {
+   "name": "ring",
+   "start": 3.5,
+   "end": 346.866,
+   "about": "every 2nd key, mf, held: tuning, B, string losses"
+  },
+  {
+   "name": "damper",
+   "start": 346.866,
+   "end": 429.866,
+   "about": "every 3rd key, mf, released after 1 s: dampers"
+  },
+  {
+   "name": "velocity",
+   "start": 429.866,
+   "end": 621.866,
+   "about": "8 keys x 8 velocities: hammers, velocity curve"
+  },
+  {
+   "name": "repetition",
+   "start": 621.866,
+   "end": 634.326,
+   "about": "C4 repeated at 2, 4, 8, 12 notes per second"
+  },
+  {
+   "name": "pedal",
+   "start": 634.326,
+   "end": 652.326,
+   "about": "pedalled chord, free decay; una corda off/on"
+  },
+  {
+   "name": "music",
+   "start": 652.326,
+   "end": 697.151,
+   "about": "chorale, scales, arpeggios, final chord: refcompare.py material"
+  },
+  {
+   "name": "sync_end",
+   "start": 697.151,
+   "end": 699.151,
+   "about": "staccato C5 for drift"
+  }
+ ]
+}
