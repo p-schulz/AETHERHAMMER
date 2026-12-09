@@ -19,6 +19,7 @@
 #include "aether/Noise.h"
 #include "aether/Output.h"
 #include "aether/Params.h"
+#include "aether/Workers.h"
 
 namespace aether {
 
@@ -34,6 +35,9 @@ struct EngineOptions {
     //               for all forces before it; in-block forces are dropped.
     //  2 Hybrid:    predicted + the dropped in-block part, one sub-block late.
     int busMode = 2;
+    // Extra threads for the string update (0: everything on the audio
+    // thread). Output does not depend on it, bit for bit.
+    int workers = 0;
     // Plugin use: prepare() does not design coefficients; process() outputs
     // silence until the control thread has published the first set.
     bool deferDesign = false;
@@ -169,6 +173,8 @@ private:
     void processSubBlock(int start, int n, float* outL, float* outR);
     void processWaveguide(int key, int n, float sympGain, const float* extF, float duplexBridge, float duplexRad);
     void processModal(int key, int n, float sympGain, const float* extF, float duplexBridge, float duplexRad);
+    static void stringJob(void* self, int job);
+    void runStringJob(int job);
     double hammerStep(Hammer& h, const HammerCoeffs& hc, double ysPred, double compliance);
     void swapCoefficientsIfReady();
     void onCoefficientsChanged(bool crossfade);
@@ -225,7 +231,20 @@ private:
     // action noises
     ActionNoise noise_;
     float caseDirect_[kMaxSubBlock]{}, caseNoiseX_[kMaxSubBlock]{}, boardNoiseF_[kMaxSubBlock]{};
-    float extF_[kMaxSubBlock]{};
+    // Per-key output of the string update in one sub-block: bridge force,
+    // radiation-only force (duplex) and hammer knock into its zone, plus the
+    // string-side noise force prepared before the update. Keys write only
+    // their own slot, so they can run on any thread; the slots are summed
+    // into the zones in wake order afterwards.
+    struct KeyOut {
+        float f[kMaxSubBlock], r[kMaxSubBlock], k[kMaxSubBlock], ext[kMaxSubBlock];
+        bool  useExt;
+    };
+    KeyOut keyOut_[kNumKeys]{};
+    struct StringJob { int n; float symp, duplexBridge, duplexRad; } job_{};
+    int shares_ = 1;   // string jobs per sub-block: key % shares_ (1 + workers)
+    WorkerPool pool_;
+    bool priorityMatched_ = false;
     int   samplesSinceSustain_ = 0;
     float tmpL_[kMaxSubBlock]{}, tmpR_[kMaxSubBlock]{};
     float outGainSmoothed_ = 1;

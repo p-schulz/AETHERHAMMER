@@ -753,6 +753,47 @@ static void testDeterminism() {
     CHECK(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, "renders differ");
 }
 
+// Worker threads change who computes a key, never the result: any number of
+// workers renders bit for bit what the audio thread renders alone (busy
+// score: pedal, wide chords, repetitions, modal treble, damper noises).
+static void testWorkers() {
+    std::printf("[workers] output independent of the number of threads\n");
+    Score s;
+    s.cc(0.0, 64, 127);
+    for (int i = 0; i < 30; ++i) s.note(0.02 + 0.04 * i, 21 + 3 * i, 40 + 3 * i, 0.6);
+    for (int i = 0; i < 8; ++i) s.note(0.9 + 0.05 * i, 84 + i, 110, 0.1);
+    s.cc(1.3, 64, 0);
+    for (int i = 0; i < 6; ++i) s.note(1.4 + 0.08 * i, 60, 70 + 8 * i, 0.06);
+    std::vector<float> ref, L, R;
+    for (int w = 0; w <= 3; ++w) {
+        Engine e;
+        EngineOptions o;
+        o.workers = w;
+        e.prepare(kFs, 128, o);
+        render(e, s, 2.5, L, R);
+        if (w == 0) { ref = L; continue; }
+        const bool same = L.size() == ref.size() && std::memcmp(L.data(), ref.data(), L.size() * sizeof(float)) == 0;
+        std::printf("  %d worker%s: %s\n", w, w > 1 ? "s" : "", same ? "bit identical" : "DIFFERENT");
+        CHECK(same, "%d workers change the output", w);
+    }
+    // and no allocation in process() with workers either
+    Engine e;
+    EngineOptions o;
+    o.workers = 2;
+    e.prepare(kFs, 512, o);
+    std::vector<float> l(512), r(512);
+    Event ev[24];
+    int n = 0;
+    ev[n++] = {0, EventType::Controller, 64, 127};
+    for (int i = 0; i < 20; ++i) ev[n++] = {uint32_t(i * 20), EventType::NoteOn, uint8_t(30 + i * 3), 100};
+    e.process(l.data(), r.data(), 512, ev, n); // first call matches the workers' priority (may allocate in libc)
+    gAllocs = 0;
+    gCountAllocs = true;
+    for (int b = 0; b < 8; ++b) e.process(l.data(), r.data(), 512, nullptr, 0);
+    gCountAllocs = false;
+    CHECK(gAllocs == 0, "%d allocations in process() with workers", int(gAllocs));
+}
+
 static void testNoAllocation() {
     std::printf("[realtime] no allocation inside process()\n");
     Engine e;
@@ -916,6 +957,7 @@ int main(int argc, char** argv) {
         {"duplex", testDuplex},         {"midi", testMidiFile},
         {"instrument", testInstrumentFile},
         {"polarisation", testPolarisation}, {"radiation", testRadiation},
+        {"workers", testWorkers},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

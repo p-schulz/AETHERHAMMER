@@ -44,7 +44,7 @@ Score makeScenario(const std::string& name, double seconds) {
 
 int main(int argc, char** argv) {
     double fs = 48000, seconds = 10, ghz = 0;
-    int block = 128, subBlock = 8, modalFrom = 64;
+    int block = 128, subBlock = 8, modalFrom = 64, workers = 0;
     bool horizontal = true;
     std::string only;
     for (int i = 1; i < argc; ++i) {
@@ -58,10 +58,13 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-ghz") ghz = std::atof(next().c_str());
         else if (a == "--scenario") only = next();
         else if (a == "--one-plane") horizontal = false;
-        else { std::puts("usage: aether-bench [--fs HZ] [--seconds S] [--block N] [--subblock N] [--modal-from KEY] [--cpu-ghz G] [--scenario idle|typical|worst] [--one-plane]"); return 0; }
+        else if (a == "--workers") workers = std::atoi(next().c_str());
+        else { std::puts("usage: aether-bench [--fs HZ] [--seconds S] [--block N] [--subblock N] [--modal-from KEY] [--cpu-ghz G] [--scenario idle|typical|worst] [--one-plane] [--workers N]"); return 0; }
     }
-    std::printf("fs %.0f Hz, block %d, sub-block %d, modal from key %d, %.0f s per run, %s\n", fs, block, subBlock,
-                modalFrom, seconds, horizontal ? "two string planes" : "one string plane");
+    std::printf("fs %.0f Hz, block %d, sub-block %d, modal from key %d, %.0f s per run, %s, %d worker thread%s\n", fs, block,
+                subBlock, modalFrom, seconds, horizontal ? "two string planes" : "one string plane", workers,
+                workers == 1 ? "" : "s");
+    if (workers > 0) std::puts("(load = wall time of process() on the audio thread per block; the workers' spinning is not counted)");
     std::printf("%-8s %-8s %9s %9s %9s %10s %9s %8s%s\n", "quality", "scenario", "load %", "p99 blk %", "max blk %", "ns/sample", "strings", "resets",
                 ghz > 0 ? "  cycles/sample" : "");
     const char* qn[] = {"eco", "standard", "high"};
@@ -74,6 +77,7 @@ int main(int argc, char** argv) {
             opt.subBlock = subBlock;
             opt.modalFromKey = modalFrom;
             opt.horizontal = horizontal;
+            opt.workers = workers;
             eng.prepare(fs, block, opt);
             Score score = makeScenario(sc, seconds);
             score.sort();

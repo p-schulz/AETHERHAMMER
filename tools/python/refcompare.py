@@ -53,9 +53,10 @@ from math import gcd
 import numpy as np
 from scipy.io import wavfile
 from scipy.optimize import least_squares, minimize
-from scipy.signal import butter, resample_poly, sosfilt
+from scipy.signal import butter, resample_poly, sosfilt, welch
 
 FS = 48000
+FINE_LTAS = False              # eq: also a Welch long-term spectrum with 1.5 Hz bins
 NFFT = 4096
 HOP = 480                      # 10 ms frames
 FMAX = 12000.0
@@ -225,6 +226,13 @@ def features(x, notes, onsets, gaps, t0, t1, match=None):
     F["ltas_ok"] = match["ltas_ok"] if match is not None else Bm > 2.0 * nb + 1e-30
     ltas[~F["ltas_ok"]] = np.nan
     F["ltas"] = ltas - np.nanmean(ltas)
+    if FINE_LTAS:
+        seg = x[int(t0 * FS):int(t1 * FS)].astype(np.float64)
+        fw, Pw = welch(seg, FS, nperseg=32768, noverlap=16384)
+        lf = np.array([10 * np.log10(Pw[(fw >= fc * 2 ** (-1 / 6)) & (fw < fc * 2 ** (1 / 6))].mean() + 1e-30)
+                       for fc in THIRD_OCT])
+        lf[~F["ltas_ok"]] = np.nan
+        F["ltas_fine"] = lf - np.nanmean(lf)
     F["bands_db"] = 10 * np.log10(B + 1e-20)
 
     att = []
@@ -541,9 +549,15 @@ def eq_power(gains, hp_hz, f=BAND_F, fs=ENGINE_FS):
     return np.abs(H) ** 2
 
 
+EQ_FINE = [np.geomspace(fc * 2 ** (-1 / 6), fc * 2 ** (1 / 6), 64) for fc in THIRD_OCT]
+
+
 def eq_band_db(gains, hp_hz):
-    """Power gain of the EQ per third-octave band (dB, flat spectrum inside a band)."""
-    return 10 * np.log10(BANDS @ eq_power(gains, hp_hz) / BANDS.sum(axis=1))
+    """Power gain of the EQ per third-octave band (dB, flat spectrum inside a
+    band). Compared against the fine long-term spectrum (ltas_fine), not the
+    frame analysis, whose lowest bands hold one 11.7 Hz bin each and collect
+    the stronger partials above them through the window's main lobe."""
+    return np.array([10 * np.log10(eq_power(gains, hp_hz, f).mean()) for f in EQ_FINE])
 
 
 def fit_eq(diffs, ref_ltas, g0, hp0, fit_hp, reg):
@@ -580,6 +594,8 @@ def fit_eq(diffs, ref_ltas, g0, hp0, fit_hp, reg):
 
 
 def cmd_eq(args):
+    global FINE_LTAS
+    FINE_LTAS = True
     params = parse_params(args.param)
     doc = instrument_doc({})
     case = doc.get("case", {})
@@ -606,11 +622,12 @@ def cmd_eq(args):
                 else:
                     _, Fs = sessions[i].evaluate(p, {})
                 terms, _, Sr, Ss = compare(sessions[i].Fr, Fs, {})
-                diffs.append(Ss["ltas"] - Sr["ltas"])
-                refs.append(Sr["ltas"])
+                diffs.append(Fs["ltas_fine"] - sessions[i].Fr["ltas_fine"])
+                refs.append(sessions[i].Fr["ltas_fine"])
                 ltas_terms.append(terms["ltas"])
             hist.append((list(g), hp, ltas_terms))
-            print(f"\niteration {it}: eqDb [{', '.join(f'{v:+.1f}' for v in g)}], eqHpHz {hp:.1f}")
+            print(f"\niteration {it}: eqDb [{', '.join(f'{v:+.1f}' for v in g)}], eqHpHz {hp:.1f}"
+                  " (fine long-term spectrum, simulation minus reference, dB; ltas = refcompare's cost term)")
             print("  bands " + " ".join(f"{f:6.0f}" for f in THIRD_OCT))
             for w, d, t in zip(windows, diffs, ltas_terms):
                 dd = d - np.nanmean(d)

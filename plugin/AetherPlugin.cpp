@@ -4,7 +4,8 @@
 // coefficient sets whenever a "rebuild" parameter changes. The audio thread
 // only converts MIDI and calls Engine::process(): no allocation, no locks.
 //
-// Device-dependent settings (quality ceiling, sub-block size, modal split)
+// Device-dependent settings (quality ceiling, sub-block size, modal split,
+// worker threads)
 // are not part of the project state. They come from
 //   $XDG_CONFIG_HOME/aetherhammer/device.conf  (or ~/.config/aetherhammer/device.conf)
 // so a project saved on a laptop does not overload the uConsole.
@@ -37,6 +38,7 @@ struct DeviceConfig {
     int maxQuality = 2;   // 0 eco, 1 standard, 2 high
     int subBlock = 8;
     int modalFromKey = 64;
+    int workers = 0;      // extra threads for the string update
     std::string instrument; // optional instrument override file (JSON)
 };
 
@@ -72,6 +74,8 @@ DeviceConfig loadDeviceConfig() {
             cfg.subBlock = std::clamp(std::atoi(v.c_str()), 1, aether::kMaxSubBlock);
         } else if (k == "modal_from_key") {
             cfg.modalFromKey = std::clamp(std::atoi(v.c_str()), 0, aether::kNumKeys);
+        } else if (k == "workers") {
+            cfg.workers = std::clamp(std::atoi(v.c_str()), 0, 7);
         } else if (k == "instrument") {
             cfg.instrument = v;
             if (!v.empty() && v[0] == '~')
@@ -232,6 +236,7 @@ protected:
         aether::EngineOptions opt;
         opt.subBlock = device_.subBlock;
         opt.modalFromKey = device_.modalFromKey;
+        opt.workers = device_.workers;
         opt.deferDesign = true; // the control thread designs; silence until then
         engine_.prepare(getSampleRate(), int(getBufferSize()), opt);
         prepared_ = true;
