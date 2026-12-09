@@ -105,9 +105,12 @@ double radEnvelope(const CaseSpec& cs, double f) {
 }
 
 void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& out) {
-    const int Ns = p.quality == Quality::Eco ? 32 : (p.quality == Quality::High ? 64 : 48);
-    out.numSections = Ns;
     const double fLo = cs.highBandLoHz, fHi = std::min(cs.highBandHiHz, 0.45 * p.fs);
+    // Sections per octave by quality (5.3 / 8 / 10.7): a sparser bank colours
+    // the partials with wider, deeper peaks and notches.
+    const double perOct = p.quality == Quality::Eco ? 16.0 / 3.0 : (p.quality == Quality::High ? 32.0 / 3.0 : 8.0);
+    const int Ns = std::clamp(int(std::lround(perOct * std::log2(fHi / fLo))), 8, kMaxBankSections);
+    out.numSections = Ns;
     const double ratio = std::pow(fHi / fLo, 1.0 / (Ns - 1));
     Rng rng(cs.seed);
     for (int j = 0; j < Ns; ++j) {
@@ -148,6 +151,13 @@ void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& o
         const double s = std::sqrt(eT / std::max(eH, 1e-30));
         for (int j = 0; j < Ns; ++j) out.bankOut[j][z] = float(out.bankOut[j][z] * s);
     }
+    // Below the bank: a smooth band per zone. (Starting the bank itself lower
+    // stretches its sections over more octaves; the coarser colouring put
+    // 25-30 dB notches on single partials and misled the strike-point fit.)
+    const bool bass = cs.bassGain > 0 && fLo > 1.5 * cs.radHpHz;
+    out.bassGain = bass ? float(cs.bassGain) : 0.0f;
+    out.bassLpA = float(onePoleA(fLo, p.fs));
+    out.bassHpA = float(onePoleA(cs.radHpHz, p.fs));
 }
 
 void designCase(const CaseSpec& cs, double fs, OutputCoeffs& out) {

@@ -210,6 +210,9 @@ private:
     float vbPeak_[kNumZones]{}; // last sub-block peak, for waking sleeping strings
     float zoneF_[kNumZones][kMaxSubBlock]{};
     float zoneRad_[kNumZones][kMaxSubBlock]{}; // radiation-only bridge force (duplex)
+    float zoneKnock_[kNumZones][kMaxSubBlock]{}; // hammer knock force, high-passed into the board
+    float knockHp_[kNumZones][2]{};
+    float knockA_ = 0;
     float vbPred_[kNumZones][kMaxSubBlock]{}; // bus velocity seen by the strings in the current sub-block
     float ziPred_[kNumZones][kMaxSubBlock]{};  // zero-input board velocity over the sub-block
     float resRing_[kNumZones][kVbRing]{};      // actual - predicted board velocity (hybrid bus)

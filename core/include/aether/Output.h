@@ -35,6 +35,11 @@ struct OutputCoeffs {
     float bankA2[kMaxBankSections]{};
     float bankIn[kMaxBankSections][kNumZones]{};
     float bankOut[kMaxBankSections][kNumZones]{};
+    // Bass band (radHpHz .. highBandLoHz, below the bank): each zone's
+    // resistive bridge velocity through a one-pole low-pass and a second-
+    // order high-pass (two one-poles: the board is a dipole below its first
+    // modes) to its own source.
+    float bassGain = 0, bassLpA = 0, bassHpA = 0;
     // Case / rim / frame resonators (driven by the board and by action noises).
     float caseB[kNumCaseModes]{}, caseA1[kNumCaseModes]{}, caseA2[kNumCaseModes]{};
     float caseFromBoard = 0;
@@ -103,6 +108,7 @@ private:
     float bu1_[kMaxBankSections]{}, bu2_[kMaxBankSections]{};
     float by1_[kMaxBankSections]{}, by2_[kMaxBankSections]{};
     float cy1_[kNumCaseModes]{}, cy2_[kNumCaseModes]{};
+    float bassLp_[kNumZones]{}, bassHp_[kNumZones]{}, bassHp2_[kNumZones]{};
 
     // delay lines
     std::vector<float> src_[kNumSources];

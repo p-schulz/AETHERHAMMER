@@ -92,12 +92,13 @@ struct CaseSpec {
     double caseModeHz[kNumCaseModes] = {98, 162, 245, 370, 560, 870};
     double caseModeQ[kNumCaseModes]  = {14, 18, 20, 22, 25, 25};
     double caseFromBoard = 0.02;  // rim excitation by the soundboard (relative)
-    // Resonator bank range. The bank also carries 50-250 Hz: the modal low
-    // band alone (monopole weights) leaves the bass partials 15-30 dB short.
-    double highBandLoHz = 50, highBandHiHz = 16000;
-    // Envelope of the radiated high band: first-order high-pass at radHpHz,
-    // low-pass of order radLpOrder (need not be whole) at radLpHz.
-    double radHpHz = 60, radLpHz = 7000, radLpOrder = 1.0;
+    double highBandLoHz = 250, highBandHiHz = 16000; // resonator bank range
+    // Envelope of the radiated band: first-order high-pass at radHpHz,
+    // low-pass of order radLpOrder (need not be whole) at radLpHz. From
+    // radHpHz up to the bank, each zone radiates its bridge velocity
+    // directly with the gain bassGain: the modal low band alone (monopole
+    // weights) leaves the bass partials 15-30 dB short.
+    double radHpHz = 60, radLpHz = 7000, radLpOrder = 1.0, bassGain = 2.0;
     unsigned seed = 0xca5e0123u;
 };
 

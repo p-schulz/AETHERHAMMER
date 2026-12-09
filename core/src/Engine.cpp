@@ -27,7 +27,8 @@ constexpr float kRumbleN    = 1.5f;
 constexpr float kKickN      = 0.3f;    // damper leaving the string
 constexpr float kDuplexRad  = 28.0f;   // duplex radiation share (see processSubBlock)
 constexpr float kFriction   = 0.15f;   // damper landing: force per (Z * string velocity)
-constexpr float kOutScale = 31.0f;       // bridge velocity (m/s) -> full scale (default ORTF 3 m, room on): C4 v127 ~ -11 dBFS, pedal scenario ~ -4.6 dBFS
+constexpr double kKnockHpHz = 100.0;   // knock: second-order high-pass (a one-sided pulse rings the lowest plate modes)
+constexpr float kOutScale = 34.0f;       // bridge velocity (m/s) -> full scale (default ORTF 3 m, room on): C4 v127 ~ -15 dBFS, pedal scenario ~ -5 dBFS
 
 // Flush denormals to zero for the duration of process().
 struct DenormalGuard {
@@ -137,6 +138,7 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
     output_.prepare(fs_);
     if (cs_->generation != 0) output_.setCoeffs(cs_->out, false);
     noise_.prepare(fs_);
+    knockA_ = float(std::exp(-2.0 * kPi * kKnockHpHz / fs_));
     reset();
 }
 
@@ -155,6 +157,7 @@ void Engine::reset() {
         for (int i = 0; i < kMaxStringsPerKey; ++i) { c.buf[i] = bufs[i]; c.bufH[i] = bufsH[i]; c.cap[i] = caps[i]; }
     }
     numAwake_ = 0;
+    std::memset(knockHp_, 0, sizeof knockHp_);
     std::memset(boardS1_, 0, sizeof boardS1_);
     std::memset(boardS2_, 0, sizeof boardS2_);
     std::memset(boardV1_, 0, sizeof boardV1_);
@@ -583,7 +586,7 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
                 F = hammerStep(h, kc.hammer, ysPred, compliance);
                 if (h.released && h.releaseAt < 0) h.releaseAt = s;
                 h.ys = ysPred + compliance * F;
-                zf[s] += kc.knock * float(F);   // knock: straight into the board
+                zoneKnock_[zone][s] += kc.knock * float(F);   // knock: straight into the board
                 if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = float(F);
                 // the felt also pushes the string sideways a little
                 if (hOn && F != 0.0) {
@@ -734,7 +737,8 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
         }
         const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = yR * FbSum + vb;
-        zf[s] += FbSum + kap * FbH + kc.knock * Fhammer;
+        zf[s] += FbSum + kap * FbH;
+        zoneKnock_[zone][s] += kc.knock * Fhammer;
         if (kc.duplex.numModes) {
             const float fd = duplexStep(c, kc.duplex, yR * FbSum);
             zf[s] += duplexBridge * fd;
@@ -788,6 +792,7 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
     for (int z = 0; z < kNumZones; ++z) {
         std::fill(zoneF_[z], zoneF_[z] + n, 0.0f);
         std::fill(zoneRad_[z], zoneRad_[z] + n, 0.0f);
+        std::fill(zoneKnock_[z], zoneKnock_[z] + n, 0.0f);
     }
 
     const float symp = getParam(ParamId::SympResonance);
@@ -873,7 +878,13 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
     float peak[kNumZones] = {0, 0, 0, 0};
     for (int s = 0; s < n; ++s) {
         float Fz[kNumZones];
-        for (int z = 0; z < kNumZones; ++z) Fz[z] = zoneF_[z][s] + boardNoiseF_[s];
+        for (int z = 0; z < kNumZones; ++z) {
+            const float x = zoneKnock_[z][s];
+            knockHp_[z][0] = x + knockA_ * (knockHp_[z][0] - x);
+            const float h1 = x - knockHp_[z][0];
+            knockHp_[z][1] = h1 + knockA_ * (knockHp_[z][1] - h1);
+            Fz[z] = zoneF_[z][s] + boardNoiseF_[s] + (h1 - knockHp_[z][1]);
+        }
         float vb[kNumZones] = {0, 0, 0, 0};
         float low[kNumZones] = {0, 0, 0, 0};
         for (int k = 0; k < K; ++k) {

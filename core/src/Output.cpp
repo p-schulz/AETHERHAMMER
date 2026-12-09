@@ -31,6 +31,9 @@ void OutputStage::reset() {
     std::memset(by2_, 0, sizeof by2_);
     std::memset(cy1_, 0, sizeof cy1_);
     std::memset(cy2_, 0, sizeof cy2_);
+    std::memset(bassLp_, 0, sizeof bassLp_);
+    std::memset(bassHp_, 0, sizeof bassHp_);
+    std::memset(bassHp2_, 0, sizeof bassHp2_);
     for (auto& v : src_) std::fill(v.begin(), v.end(), 0.0f);
     std::fill(room_.begin(), room_.end(), 0.0f);
     for (auto& v : fdn_) std::fill(v.begin(), v.end(), 0.0f);
@@ -90,6 +93,15 @@ void OutputStage::process(int n, const float (*lowZ)[kMaxSubBlock], const float 
         // ---- sources ------------------------------------------------------
         float src[kNumSources];
         for (int z = 0; z < kNumZones; ++z) src[z] = lowZ[z][s];
+        if (c.bassGain != 0.0f)
+            for (int z = 0; z < kNumZones; ++z) {
+                const float x = hiX[z][s];
+                bassLp_[z] = x + c.bassLpA * (bassLp_[z] - x);                       // low-pass at the bank's start
+                bassHp_[z] = bassLp_[z] + c.bassHpA * (bassHp_[z] - bassLp_[z]);     // its low-pass at radHpHz
+                const float h1 = bassLp_[z] - bassHp_[z];                            // high-pass = signal - low-pass
+                bassHp2_[z] = h1 + c.bassHpA * (bassHp2_[z] - h1);
+                src[z] += c.bassGain * (h1 - bassHp2_[z]);                           // twice
+            }
         for (int j = 0; j < Ns; ++j) {
             float u = 0;
             for (int z = 0; z < kNumZones; ++z) u += c.bankIn[j][z] * hiX[z][s];

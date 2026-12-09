@@ -468,7 +468,9 @@ def analyze_note(x, fs, midi, start=None, release=None, end=None, a4=440.0, matc
         X0 = np.stack([np.ones_like(n), np.log(n), np.log(n) ** 2], axis=1)
         r0 = a - X0 @ np.linalg.lstsq(X0, a, rcond=None)[0]
         best = None
-        for beta in np.arange(0.07, 0.2001, 0.0005):  # below 0.07: half-ratio aliases
+        # real strike points lie at 1/16-1/7 of the length; below 0.07 and
+        # above 0.17 the comb fit finds half- and double-ratio aliases
+        for beta in np.arange(0.07, 0.1701, 0.0005):
             comb = 20 * np.log10(np.abs(np.sin(np.pi * n * beta)) + 0.03)
             X = np.column_stack([X0, comb])
             coef = np.linalg.lstsq(X, a, rcond=None)[0]

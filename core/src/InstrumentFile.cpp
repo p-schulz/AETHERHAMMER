@@ -315,7 +315,7 @@ bool applyInstrumentOverride(InstrumentDesc& dOut, const std::string& json, std:
             if (!applyScalars(v, "case",
                               {{"caseFromBoard", &c.caseFromBoard}, {"highBandLoHz", &c.highBandLoHz},
                                {"highBandHiHz", &c.highBandHiHz}, {"radHpHz", &c.radHpHz}, {"radLpHz", &c.radLpHz},
-                               {"radLpOrder", &c.radLpOrder}},
+                               {"radLpOrder", &c.radLpOrder}, {"bassGain", &c.bassGain}},
                               {{"caseModeHz", {c.caseModeHz, kNumCaseModes}}, {"caseModeQ", {c.caseModeQ, kNumCaseModes}}},
                               err))
                 return fail(err);
