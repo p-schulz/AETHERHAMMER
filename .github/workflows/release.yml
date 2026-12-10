@@ -118,9 +118,16 @@ jobs:
 
           The plugin plays the calibrated grand by default: the built-in grand fitted to a recording of `calibration/calibration.mid` (strings, decay, hammers and radiation), with the parameter values it was fitted with (program "Calibrated Grand"). `instrument = builtin` in `device.conf` plays the uncalibrated grand. `calibrated_grand.json` is the same calibration as a file, for `aether-render` and as a starting point for your own fits. `workers = N` in `device.conf` spreads the strings over N extra threads (same output).
           EOF
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          # A published release for this tag gets fresh files. A draft is left over
+          # from a tag that was deleted and pushed again (its notes and files are
+          # stale): replace it with a new release.
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$draft" = "false" ]; then
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
+            if [ "$draft" = "true" ]; then
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+            fi
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "AETHERHAMMER $TAG" --notes-file notes.md --generate-notes
           fi
