@@ -8,6 +8,10 @@
 // calibration (instruments/calibrated_grand.json), and the parameter defaults
 // are the values it was fitted with.
 //
+// An instrument file given in device.conf is reloaded when it changes
+// (checked twice per second on the control thread), so its fields can be
+// tuned while playing in any host.
+//
 // Device-dependent settings (quality ceiling, sub-block size, modal split,
 // worker threads, instrument)
 // are not part of the project state. They come from
@@ -15,6 +19,8 @@
 // so a project saved on a laptop does not overload the uConsole.
 #include "DistrhoPlugin.hpp"
 #include "aether/InstrumentFile.h"
+
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <atomic>
@@ -140,6 +146,10 @@ public:
             aether::InstrumentDesc d = aether::makeConcertGrand();
             std::string err;
             const bool cal = device_.instrument == "calibrated";
+            if (!cal) {
+                instrumentPath_ = device_.instrument;   // watched from now on, even if it does not load yet
+                fileStamp(instrumentPath_, instrumentStamp_);
+            }
             const bool ok = cal ? aether::applyInstrumentOverride(d, aether::calibratedGrandJson(), &err)
                                 : aether::loadInstrumentFile(device_.instrument, d, &err);
             if (ok) {
@@ -247,6 +257,7 @@ protected:
         // Store the requested values, not the device-capped ones.
         float values[kNumParams];
         for (int i = 0; i < kNumParams; ++i) values[i] = requested_[i].load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(descMutex_); // the state names the instrument, which a reload replaces
         return String(engine_.getState(values).c_str());
     }
 
@@ -317,11 +328,48 @@ private:
         for (int i = 0; i < kNumParams; ++i) applyToEngine(i);
     }
 
+    // Modification time and size of a file (0 if it does not exist).
+    static bool fileStamp(const std::string& path, long long& stamp) {
+        struct stat st {};
+        if (::stat(path.c_str(), &st) != 0) { stamp = 0; return false; }
+        stamp = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec + (long long)st.st_size * 7919LL;
+        return true;
+    }
+
+    // Reloads the instrument file when it has changed and then stayed the same
+    // for one check (editors write in steps). A file that does not parse keeps
+    // the previous instrument. The new description reaches the audio thread
+    // through the normal redesign (dirty flag), like a rebuild parameter.
+    void checkInstrumentFile() {
+        if (instrumentPath_.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastCheck_ < std::chrono::milliseconds(500)) return;
+        lastCheck_ = now;
+        long long stamp = 0;
+        fileStamp(instrumentPath_, stamp);
+        if (stamp == instrumentStamp_) { pendingStamp_ = -1; return; }
+        if (stamp != pendingStamp_) { pendingStamp_ = stamp; return; } // wait until it settles
+        pendingStamp_ = -1;
+        instrumentStamp_ = stamp;
+        aether::InstrumentDesc d = aether::makeConcertGrand();
+        std::string err;
+        if (!aether::loadInstrumentFile(instrumentPath_, d, &err)) {
+            std::fprintf(stderr, "AETHERHAMMER: %s not reloaded: %s\n", instrumentPath_.c_str(), err.c_str());
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> dl(descMutex_);
+            engine_.setInstrument(d);
+        }
+        std::fprintf(stderr, "AETHERHAMMER: reloaded %s\n", instrumentPath_.c_str());
+    }
+
     // Designs coefficient sets off the audio thread. Cold design of the full
     // keyboard takes seconds on the CM4; later changes hit the design cache.
     void controlLoop() {
         std::unique_lock<std::mutex> lk(mutex_);
         while (!quit_) {
+            checkInstrumentFile();
             if (prepared_ && engine_.coefficientsDirty()) {
                 engine_.updateCoefficients();
                 continue;
@@ -332,6 +380,11 @@ private:
 
     DeviceConfig device_;
     bool calibrated_ = false;       // the compiled-in calibrated grand is playing
+    // instrument file watched for changes (control thread only)
+    std::string instrumentPath_;
+    long long instrumentStamp_ = 0, pendingStamp_ = -1;
+    std::chrono::steady_clock::time_point lastCheck_{};
+    mutable std::mutex descMutex_;  // control thread (reload) vs. host thread (getState)
     aether::Engine engine_;
     std::atomic<float> requested_[kNumParams];
     aether::Event events_[kMaxEventsPerChunk];

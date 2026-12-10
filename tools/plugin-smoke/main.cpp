@@ -4,6 +4,8 @@
 //
 //   aether-clap-smoke path/to/aetherhammer.clap
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cmath>
@@ -267,6 +269,63 @@ int main(int argc, char** argv) {
     plugin->stop_processing(plugin);
     plugin->deactivate(plugin);
     plugin->destroy(plugin);
+
+    // A second instance with "instrument = <file>" in device.conf: a change of
+    // the file reaches the instrument (its name shows up in the state) without
+    // reloading the plugin. Not activated: the control thread watches the file
+    // anyway, and a second cold design would cost minutes under qemu.
+    std::printf("[reload] instrument file edited while loaded\n");
+    {
+        char dir[] = "/tmp/aether-smoke-XXXXXX";
+        CHECK(mkdtemp(dir) != nullptr, "mkdtemp");
+        const std::string base = dir, conf = base + "/aetherhammer", inst = base + "/inst.json";
+        mkdir(conf.c_str(), 0755);
+        auto write = [](const std::string& path, const std::string& text) {
+            FILE* f = std::fopen(path.c_str(), "w");
+            if (f) { std::fputs(text.c_str(), f); std::fclose(f); }
+        };
+        write(inst, "{\"name\": \"Reload A\", \"board\": {\"lossFactor\": 0.03}}\n");
+        write(conf + "/device.conf", "instrument = " + inst + "\n");
+        setenv("XDG_CONFIG_HOME", dir, 1);
+        const clap_plugin_t* p2 = factory->create_plugin(factory, &kHost, desc->id);
+        CHECK(p2 && p2->init(p2), "create/init second instance");
+        const auto* st2 = p2 ? static_cast<const clap_plugin_state_t*>(p2->get_extension(p2, CLAP_EXT_STATE)) : nullptr;
+        auto stateHas = [&](const char* needle) {
+            MemStream ms;
+            clap_ostream_t os{&ms, MemStream::write};
+            return st2 && st2->save(p2, &os) && ms.data.find(needle) != std::string::npos;
+        };
+        CHECK(stateHas("Reload A"), "instrument file not loaded at start");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        write(inst, "{\"name\": \"Reload B\", \"board\": {\"lossFactor\": 0.025}}\n");
+        const auto t0 = std::chrono::steady_clock::now();
+        bool seen = false;
+        while (!seen && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            seen = stateHas("Reload B");
+        }
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("  %s after %.2f s\n", seen ? "reloaded" : "not reloaded", dt);
+        CHECK(seen, "edited instrument file not reloaded within 20 s");
+        // a file that does not parse keeps the previous instrument; the next good one loads
+        write(inst, "{\"name\": \"Reload C\", \"board\": {\"lossFactor\": }\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+        CHECK(stateHas("Reload B") && !stateHas("Reload C"), "broken file replaced the instrument");
+        write(inst, "{\"name\": \"Reload D\"}\n");
+        seen = false;
+        const auto t1 = std::chrono::steady_clock::now();
+        while (!seen && std::chrono::steady_clock::now() - t1 < std::chrono::seconds(20)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            seen = stateHas("Reload D");
+        }
+        std::printf("  broken file kept the previous instrument; the next good file %s\n", seen ? "loaded" : "did NOT load");
+        CHECK(seen, "instrument not reloaded after a broken file");
+        if (p2) p2->destroy(p2);
+        std::remove((conf + "/device.conf").c_str());
+        rmdir(conf.c_str());
+        std::remove(inst.c_str());
+        rmdir(dir);
+    }
     entry->deinit();
     dlclose(lib);
     std::printf("%s\n", failures ? "FAILED" : "OK");

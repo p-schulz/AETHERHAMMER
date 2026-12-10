@@ -102,7 +102,7 @@ max_quality = standard   # eco | standard | high
 sub_block = 8            # bridge bus delay in samples (1..32)
 modal_from_key = 64      # first key (0 = A0) using modal strings
 workers = 0              # extra threads for the string update (0..7; same output)
-instrument = calibrated  # calibrated (default, compiled in) | builtin | path of an instrument file
+instrument = calibrated  # calibrated (default, compiled in) | builtin | path of an instrument file (reloaded when it changes)
 worker_spin_us = 300     # idle workers spin this long before they sleep
 ```
 
@@ -180,7 +180,7 @@ Limits:
 
 ### Instrument description
 
-The built-in concert grand is a set of anchor curves over the 88 keys (`core/src/Instrument.cpp`). An override file changes them without recompiling. Load it with `aether-render --instrument file.json`, or in the plugin with `instrument = /path/file.json` in `device.conf` (in place of the compiled-in calibration). The format is documented in `core/include/aether/InstrumentFile.h`:
+The built-in concert grand is a set of anchor curves over the 88 keys (`core/src/Instrument.cpp`). An override file changes them without recompiling. Load it with `aether-render --instrument file.json`, or in the plugin with `instrument = /path/file.json` in `device.conf` (in place of the compiled-in calibration). The plugin checks that file twice per second and reloads it once a change has settled, so its fields can be edited while playing in any host. Notes that are sounding switch to the new coefficients like after any rebuild parameter. A file that does not parse keeps the previous instrument; the reason goes to stderr. The format is documented in `core/include/aether/InstrumentFile.h`:
 
 ```json
 {
