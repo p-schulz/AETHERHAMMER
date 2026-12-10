@@ -704,6 +704,14 @@ FIELDS = {
 }
 
 
+# Fields whose correction outside the measured keys is the median over the
+# measured keys, not the outermost key's: the strike point varies smoothly
+# along the keyboard, and its per-key measure (comb notches in the partial
+# levels) can lock onto the radiation's colouring of single partials. Held at
+# the edge, one such key set the strike point of the whole treble.
+HOLD_MEDIAN = {"strikeRatio"}
+
+
 def corrections(ref, sim, state, fields=FIELDS):
     """Per-field anchors of the next correction, and a report.
 
@@ -750,6 +758,13 @@ def corrections(ref, sim, state, fields=FIELDS):
                 sens = float(np.clip(np.median(ss), 0.2, 2.0))
         raw = [float(np.clip((t[k] - m[k]) / sens, -0.5, 0.5)) if mode == "ratio" else t[k] - m[k] for k in keys]
         anchors = smooth(keys, raw, half)
+        if field in HOLD_MEDIAN and anchors:
+            med = float(np.median(raw))
+            if anchors[0][0] > 0:
+                anchors = [[0, med], [max(0, anchors[0][0] - 1), med]] + anchors
+            if anchors[-1][0] < 87:
+                anchors = anchors + [[min(87, anchors[-1][0] + 1), med], [87, med]]
+            anchors = [a for i, a in enumerate(anchors) if i == 0 or a[0] != anchors[i - 1][0]]
         applied = {k: curve_at({"add": anchors}, k) if anchors else 0.0 for k in keys}
         state[field] = {"m": m, "c": applied}
         if mode == "ratio":
