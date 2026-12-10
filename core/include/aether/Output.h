@@ -43,6 +43,10 @@ struct OutputCoeffs {
     // Case / rim / frame resonators (driven by the board and by action noises).
     float caseB[kNumCaseModes]{}, caseA1[kNumCaseModes]{}, caseA2[kNumCaseModes]{};
     float caseFromBoard = 0;
+    // Radiation EQ on the stereo output (biquads, a0 = 1; double: the low
+    // sections' poles sit close to the unit circle).
+    int    eqN = 0;
+    double eqB[kMaxEqSections][3]{}, eqA[kMaxEqSections][2]{};
     // Microphones.
     int     numMics = 2;
     int     numPaths[kMaxMics]{};
@@ -109,6 +113,7 @@ private:
     float by1_[kMaxBankSections]{}, by2_[kMaxBankSections]{};
     float cy1_[kNumCaseModes]{}, cy2_[kNumCaseModes]{};
     float bassLp_[kNumZones]{}, bassHp_[kNumZones]{}, bassHp2_[kNumZones]{};
+    double eqS_[2][kMaxEqSections][2]{};   // output EQ state per channel
 
     // delay lines
     std::vector<float> src_[kNumSources];

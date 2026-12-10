@@ -218,7 +218,8 @@ void solveCoreForB(KeySpec& k, double B) {
 
 bool applyScalars(const JValue& v, const char* what,
                   const std::vector<std::pair<const char*, double*>>& scalars,
-                  const std::vector<std::pair<const char*, std::pair<double*, int>>>& arrays, std::string& err) {
+                  const std::vector<std::pair<const char*, std::pair<double*, int>>>& arrays, std::string& err,
+                  const std::vector<std::pair<const char*, std::pair<double*, int>>>& signedArrays = {}) {
     if (v.type != JValue::Object) { err = std::string(what) + ": expected an object"; return false; }
     for (const auto& [name, x] : v.obj) {
         bool done = false;
@@ -240,6 +241,22 @@ bool applyScalars(const JValue& v, const char* what,
                         return false;
                     }
                     arr.first[i] = x.arr[size_t(i)].num;
+                }
+                done = true;
+            }
+        for (const auto& [n, arr] : signedArrays)
+            if (name == n) {
+                if (x.type != JValue::Array || int(x.arr.size()) != arr.second) {
+                    err = std::string(what) + "." + name + ": expected " + std::to_string(arr.second) + " numbers";
+                    return false;
+                }
+                for (int i = 0; i < arr.second; ++i) {
+                    const JValue& e = x.arr[size_t(i)];
+                    if (e.type != JValue::Number || !std::isfinite(e.num)) {
+                        err = std::string(what) + "." + name + ": expected numbers";
+                        return false;
+                    }
+                    arr.first[i] = e.num;
                 }
                 done = true;
             }
@@ -315,9 +332,9 @@ bool applyInstrumentOverride(InstrumentDesc& dOut, const std::string& json, std:
             if (!applyScalars(v, "case",
                               {{"caseFromBoard", &c.caseFromBoard}, {"highBandLoHz", &c.highBandLoHz},
                                {"highBandHiHz", &c.highBandHiHz}, {"radHpHz", &c.radHpHz}, {"radLpHz", &c.radLpHz},
-                               {"radLpOrder", &c.radLpOrder}, {"bassGain", &c.bassGain}},
+                               {"radLpOrder", &c.radLpOrder}, {"bassGain", &c.bassGain}, {"eqHpHz", &c.eqHpHz}},
                               {{"caseModeHz", {c.caseModeHz, kNumCaseModes}}, {"caseModeQ", {c.caseModeQ, kNumCaseModes}}},
-                              err))
+                              err, {{"eqDb", {c.eqDb, kNumEqBands}}}))
                 return fail(err);
         } else {
             return fail("unknown section '" + section + "'");

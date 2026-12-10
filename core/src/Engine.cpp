@@ -93,6 +93,10 @@ void Engine::prepare(double sampleRate, int maxBlock, const EngineOptions& opt) 
     opt_ = opt;
     opt_.subBlock = std::clamp(opt_.subBlock, 1, std::min(kMaxSubBlock, kVbRing / 2));
     opt_.modalFromKey = std::clamp(opt_.modalFromKey, 0, kNumKeys);
+    opt_.workers = std::clamp(opt_.workers, 0, 7);
+    pool_.start(opt_.workers, opt_.workerSpinUs);
+    shares_ = 1 + pool_.size();
+    priorityMatched_ = false;
 
     for (auto& s : slots_) s = std::make_unique<CoeffSet>();
     audioSlot_ = 0;
@@ -155,6 +159,8 @@ void Engine::reset() {
         for (int i = 0; i < kMaxStringsPerKey; ++i) { bufs[i] = c.buf[i]; bufsH[i] = c.bufH[i]; caps[i] = c.cap[i]; }
         c = Chorus{};
         for (int i = 0; i < kMaxStringsPerKey; ++i) { c.buf[i] = bufs[i]; c.bufH[i] = bufsH[i]; c.cap[i] = caps[i]; }
+        c.rng = 0xF1C7104ull + 0x9E3779B97F4A7C15ull * uint64_t(k + 1);
+        awake_[k] = false;
     }
     numAwake_ = 0;
     std::memset(knockHp_, 0, sizeof knockHp_);
@@ -264,8 +270,8 @@ void Engine::applyEvent(const Event& e) {
 
 void Engine::wake(int key) {
     Chorus& c = chorus_[key];
-    if (c.awake) return;
-    c.awake = true;
+    if (awake_[key]) return;
+    awake_[key] = true;
     c.energy = 0;
     c.awakeSamples = 0;
     c.modalDamperApplied = -1.0f;
@@ -292,7 +298,7 @@ void Engine::sleep(int key) {
     c.dv1 = c.dv2 = 0;
     c.energy = 0;
     c.hammer.active = false;
-    c.awake = false;
+    awake_[key] = false;
 }
 
 void Engine::noteOn(int key, int velocity) {
@@ -515,8 +521,9 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
     const float hHam = hOn ? kc.hHammer : 0.0f;
     const int zone = kc.zone;
     const int D = opt_.subBlock;
-    float* zf = zoneF_[zone];
-    float* zr = zoneRad_[zone];
+    KeyOut& out = keyOut_[key];
+    float (*frk)[3] = out.frk;   // bridge force, radiation-only force, knock
+    for (int s = 0; s < n; ++s) frk[s][0] = frk[s][1] = frk[s][2] = 0.0f;
     Hammer& h = c.hammer;
     const DuplexCoeffs& dpx = kc.duplex;
     float eAcc = 0;
@@ -560,11 +567,11 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
                 eAcc += hplus[i] * hplus[i];
             }
         }
-        zf[s] += Fv;
+        frk[s][0] += Fv;
         if (dpx.numModes) {
             const float fd = duplexStep(c, dpx, uStr);
-            zf[s] += duplexBridge * fd;
-            zr[s] += duplexRad * fd;
+            frk[s][0] += duplexBridge * fd;
+            frk[s][1] += duplexRad * fd;
         }
         for (int i = 0; i < ns; ++i) {
             c.buf[i][c.w[i]] = vJ - vplus[i];
@@ -586,7 +593,7 @@ void Engine::processWaveguide(int key, int n, float sympGain, const float* extF,
                 F = hammerStep(h, kc.hammer, ysPred, compliance);
                 if (h.released && h.releaseAt < 0) h.releaseAt = s;
                 h.ys = ysPred + compliance * F;
-                zoneKnock_[zone][s] += kc.knock * float(F);   // knock: straight into the board
+                frk[s][2] += kc.knock * float(F);   // knock: straight into the board
                 if (key == probeKey_ && probeLen_ < probeCap_) probeBuf_[probeLen_++] = float(F);
                 // the felt also pushes the string sideways a little
                 if (hOn && F != 0.0) {
@@ -628,8 +635,9 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
     const float hHam = hOn ? kc.hHammer : 0.0f;
     const int zone = kc.zone;
     const int D = opt_.subBlock;
-    float* zf = zoneF_[zone];
-    float* zr = zoneRad_[zone];
+    KeyOut& out = keyOut_[key];
+    float (*frk)[3] = out.frk;   // bridge force, radiation-only force, knock
+    for (int s = 0; s < n; ++s) frk[s][0] = frk[s][1] = frk[s][2] = 0.0f;
     Hammer& h = c.hammer;
 
     if (c.damper != c.modalDamperApplied) {
@@ -737,12 +745,12 @@ void Engine::processModal(int key, int n, float sympGain, const float* extF, flo
         }
         const float vb = sympGain * (opt_.busMode ? vbPred_[zone][s] : readVb(zone, D - s));
         const float vJ = yR * FbSum + vb;
-        zf[s] += FbSum + kap * FbH;
-        zoneKnock_[zone][s] += kc.knock * Fhammer;
+        frk[s][0] += FbSum + kap * FbH;
+        frk[s][2] += kc.knock * Fhammer;
         if (kc.duplex.numModes) {
             const float fd = duplexStep(c, kc.duplex, yR * FbSum);
-            zf[s] += duplexBridge * fd;
-            zr[s] += duplexRad * fd;
+            frk[s][0] += duplexBridge * fd;
+            frk[s][1] += duplexRad * fd;
         }
         if (hOn) {
             const float vH = kap * vb + yH * FbH;
@@ -783,8 +791,65 @@ void Engine::prepareStringNoise(int key, int n, float* extF) {
         const float nd = getParam(ParamId::NoiseDamper);
         const float z = cs_->keys[key].sumZ;
         const float amp = nd * kFriction * z * std::sqrt(std::max(0.0f, c.energy));
-        if (amp > 0)
-            for (int s = 0; s < n; ++s) extF[s] += amp * noise_.white();
+        if (amp > 0) {
+            Rng r(c.rng);
+            for (int s = 0; s < n; ++s) extF[s] += amp * float(r.bipolar());
+            c.rng = r.s;
+        }
+    }
+}
+
+void Engine::stringJob(void* self, int job) { static_cast<Engine*>(self)->runStringJob(job); }
+
+// Relative cost of one key's string update (ns per 8-sample sub-block on a
+// 2.3 GHz Xeon, two planes: single/double/triple waveguide 215/315/425,
+// modal triple 1350 at 15 modes to 470 at 4; within about 10 %).
+float Engine::stringCost(int key) const {
+    const KeyCoeffs& kc = cs_->keys[key];
+    float per = 0;
+    if (kc.model == StringModel::Waveguide) per = 70.0f + 9.0f * float(kc.dispM);
+    else
+        for (int i = 0; i < kc.numStrings; ++i) per += (25.0f + 26.0f * float(kc.modal[i].numModes)) / float(kc.numStrings);
+    return 100.0f + float(kc.numStrings) * per * (kc.hOn ? 1.0f : 0.55f);
+}
+
+// Share j of the string update: a contiguous range of awake keys (in key
+// order) with about 1/shares of the total cost. Contiguous ranges keep
+// neighbouring keys, whose state shares cache lines and prefetch streams, on
+// one core; interleaving keys over the threads cost more than the threads
+// gained. With one job (no workers, or a single awake key) it is all keys.
+void Engine::runStringJob(int job) {
+    const int n = job_.n;
+    for (int ai = 0; ai < numAwake_; ++ai) {
+        const int key = awakeList_[ai];
+        if (shareOf_[key] != job) continue;
+        Chorus& c = chorus_[key];
+        KeyOut& out = keyOut_[key];
+        if (c.damper != c.damperTarget) {
+            const float step = c.damperRate * n;
+            if (c.damper < c.damperTarget) c.damper = std::min(c.damperTarget, c.damper + step);
+            else c.damper = std::max(c.damperTarget, c.damper - step);
+        }
+        float ext[kMaxSubBlock];
+        prepareStringNoise(key, n, ext);
+        const bool useExt = c.kickDelay >= 0 || (c.damperTarget > c.damper && c.damper > 0.0f);
+        if (cs_->keys[key].model == StringModel::Waveguide)
+            processWaveguide(key, n, job_.symp, useExt ? ext : nullptr, job_.duplexBridge, job_.duplexRad);
+        else
+            processModal(key, n, job_.symp, useExt ? ext : nullptr, job_.duplexBridge, job_.duplexRad);
+        c.awakeSamples += n;
+        Hammer& h = c.hammer;
+        out.released = h.released;
+        if (h.released) {
+            out.releaseV = float(h.releaseV);
+            out.releaseAt = h.releaseAt;
+            h.released = false;
+        }
+        // Sleep test, against the board's peak of the previous sub-block.
+        out.watchdog = !(c.energy < kWatchdogEnergy); // catches NaN too
+        out.sleepReq = opt_.sleepEnabled && !h.active && c.kickDelay < 0 && c.energy < kSleepEnergy &&
+                       c.awakeSamples > int(0.1 * fs_) &&
+                       (c.damper >= 0.5f || job_.symp * vbPeak_[cs_->keys[key].zone] <= kWakeVb);
     }
 }
 
@@ -835,36 +900,53 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
 
     // Pending damper kicks wake their (possibly sleeping) strings.
     for (int key = 0; key < kNumKeys; ++key) {
-        Chorus& c = chorus_[key];
-        if (c.kickDelay >= 0 && c.kickDelay < n && !c.awake) wake(key);
+        if (awake_[key]) continue;
+        const Chorus& c = chorus_[key];
+        if (c.kickDelay >= 0 && c.kickDelay < n) wake(key);
     }
 
-    // Strings
+    // Strings. Within a sub-block every key reads only the board's prediction
+    // and its own state, so the keys may run on the worker threads: each
+    // share is a contiguous range of awake keys with about equal cost, and
+    // everything per key (damper motion, string-side noises from the key's
+    // own generator, the update, the sleep test) happens in its share. The
+    // audio thread then sums the keys' forces into the zones in wake order
+    // (the same result on any number of threads) and fires the back-check
+    // noises.
+    const int P = numAwake_ > 1 ? shares_ : 1;
+    if (P > 1) {
+        float total = 0;
+        for (int key = 0; key < kNumKeys; ++key)
+            if (awake_[key]) total += stringCost(key);
+        float acc = 0;
+        for (int key = 0; key < kNumKeys; ++key)
+            if (awake_[key]) {
+                const float c = stringCost(key);
+                shareOf_[key] = int8_t(std::min(P - 1, int(float(P) * (acc + 0.5f * c) / total)));
+                acc += c;
+            }
+    } else {
+        for (int ai = 0; ai < numAwake_; ++ai) shareOf_[awakeList_[ai]] = 0;
+    }
+    job_ = {n, symp, duplexBridge, duplexRad};
+    pool_.run(&Engine::stringJob, this, P);
     for (int ai = 0; ai < numAwake_; ++ai) {
         const int key = awakeList_[ai];
-        Chorus& c = chorus_[key];
-        // damper motion
-        if (c.damper != c.damperTarget) {
-            const float step = c.damperRate * n;
-            if (c.damper < c.damperTarget) c.damper = std::min(c.damperTarget, c.damper + step);
-            else c.damper = std::max(c.damperTarget, c.damper - step);
+        const KeyOut& out = keyOut_[key];
+        const int zone = cs_->keys[key].zone;
+        for (int s = 0; s < n; ++s) {
+            zoneF_[zone][s] += out.frk[s][0];
+            zoneRad_[zone][s] += out.frk[s][1];
+            zoneKnock_[zone][s] += out.frk[s][2];
         }
-        const float* ext = nullptr;
-        prepareStringNoise(key, n, extF_);
-        if (c.kickDelay >= 0 || (c.damperTarget > c.damper && c.damper > 0.0f)) ext = extF_;
-        if (cs_->keys[key].model == StringModel::Waveguide) processWaveguide(key, n, symp, ext, duplexBridge, duplexRad);
-        else processModal(key, n, symp, ext, duplexBridge, duplexRad);
-        c.awakeSamples += n;
         // hammer falls into the back check
-        Hammer& h = c.hammer;
-        if (h.released) {
-            h.released = false;
-            const double v = std::fabs(h.releaseV);
+        if (out.released) {
+            const double v = std::fabs(out.releaseV);
             // fall time, counted from the release sample; the noise pool has
             // already rendered this sub-block, so the trigger is relative to
             // the next one (the fall is always longer than a sub-block)
             const int fall = int(std::clamp(0.008 / std::max(v, 1e-3), 0.005, 0.06) * fs_);
-            const int delay = std::max(0, fall - (n - std::max(0, h.releaseAt)));
+            const int delay = std::max(0, fall - (n - std::max(0, out.releaseAt)));
             noise_.trigger(ActionNoise::Type::BackCheck, hammerNoise * kBackAmp * float(std::min(1.0, v / 4.0)), delay);
         }
     }
@@ -922,15 +1004,12 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
     // Sleep / wake / watchdog
     for (int ai = 0; ai < numAwake_;) {
         const int key = awakeList_[ai];
-        Chorus& c = chorus_[key];
+        const KeyOut& out = keyOut_[key];
         bool remove = false;
-        if (!(c.energy < kWatchdogEnergy)) { // catches NaN too
+        if (out.watchdog) {
             ++watchdogResets_;
             remove = true;
-        } else if (opt_.sleepEnabled && !c.hammer.active && c.kickDelay < 0 && c.energy < kSleepEnergy &&
-                   c.awakeSamples > int(0.1 * fs_) &&
-                   (c.damper >= 0.5f || symp * vbPeak_[cs_->keys[key].zone] <= kWakeVb)) {
-            // Quiet, not struck, and not driven by the soundboard any more.
+        } else if (out.sleepReq) { // quiet, not struck, not driven by the soundboard any more
             remove = true;
         }
         if (remove) {
@@ -941,8 +1020,8 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
         }
     }
     for (int key = 0; key < kNumKeys; ++key) {
+        if (awake_[key]) continue;
         Chorus& c = chorus_[key];
-        if (c.awake) continue;
         c.damper = c.damperTarget; // no motion needed while silent
         if (c.damper < 0.5f && symp * vbPeak_[cs_->keys[key].zone] > kWakeVb) wake(key);
     }
@@ -950,6 +1029,11 @@ void Engine::processSubBlock(int start, int n, float* outL, float* outR) {
 
 void Engine::process(float* outL, float* outR, int frames, const Event* events, int numEvents) {
     DenormalGuard guard;
+    if (!priorityMatched_) { // workers run at the audio thread's priority (once; a system call per worker)
+        pool_.matchPriorityOfCaller();
+        priorityMatched_ = true;
+    }
+    pool_.wake();
     swapCoefficientsIfReady();
     if (cs_->generation == 0) { // deferred design not finished yet
         std::fill(outL, outL + frames, 0.0f);

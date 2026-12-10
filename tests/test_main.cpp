@@ -2,6 +2,7 @@
 // Every check measures the rendered signal, not the design formulas.
 #include <atomic>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include "Score.h"
 #include "aether/Engine.h"
 #include "aether/InstrumentFile.h"
+#include "aether/Output.h"
 #include "aether/Rng.h"
 
 using namespace aether;
@@ -118,7 +120,7 @@ static void testPartials() {
             if (fn > 8000.0) break; // plan: < 1 cent up to n = 20 (audible band of strong partials)
             double pk;
             const double fm = sp.peakFreq(fn * 0.99, fn * 1.01, &pk);
-            if (pk < top - 80) continue; // near a strike-point node
+            if (pk < top - 90) continue; // near a strike-point node (or a notch of the radiation bank)
             const double c = 1200 * std::log2(fm / fn);
             ++measured;
             if (std::fabs(c) > std::fabs(worst)) { worst = c; worstN = n; }
@@ -751,6 +753,47 @@ static void testDeterminism() {
     CHECK(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, "renders differ");
 }
 
+// Worker threads change who computes a key, never the result: any number of
+// workers renders bit for bit what the audio thread renders alone (busy
+// score: pedal, wide chords, repetitions, modal treble, damper noises).
+static void testWorkers() {
+    std::printf("[workers] output independent of the number of threads\n");
+    Score s;
+    s.cc(0.0, 64, 127);
+    for (int i = 0; i < 30; ++i) s.note(0.02 + 0.04 * i, 21 + 3 * i, 40 + 3 * i, 0.6);
+    for (int i = 0; i < 8; ++i) s.note(0.9 + 0.05 * i, 84 + i, 110, 0.1);
+    s.cc(1.3, 64, 0);
+    for (int i = 0; i < 6; ++i) s.note(1.4 + 0.08 * i, 60, 70 + 8 * i, 0.06);
+    std::vector<float> ref, L, R;
+    for (int w = 0; w <= 3; ++w) {
+        Engine e;
+        EngineOptions o;
+        o.workers = w;
+        e.prepare(kFs, 128, o);
+        render(e, s, 2.5, L, R);
+        if (w == 0) { ref = L; continue; }
+        const bool same = L.size() == ref.size() && std::memcmp(L.data(), ref.data(), L.size() * sizeof(float)) == 0;
+        std::printf("  %d worker%s: %s\n", w, w > 1 ? "s" : "", same ? "bit identical" : "DIFFERENT");
+        CHECK(same, "%d workers change the output", w);
+    }
+    // and no allocation in process() with workers either
+    Engine e;
+    EngineOptions o;
+    o.workers = 2;
+    e.prepare(kFs, 512, o);
+    std::vector<float> l(512), r(512);
+    Event ev[24];
+    int n = 0;
+    ev[n++] = {0, EventType::Controller, 64, 127};
+    for (int i = 0; i < 20; ++i) ev[n++] = {uint32_t(i * 20), EventType::NoteOn, uint8_t(30 + i * 3), 100};
+    e.process(l.data(), r.data(), 512, ev, n); // first call matches the workers' priority (may allocate in libc)
+    gAllocs = 0;
+    gCountAllocs = true;
+    for (int b = 0; b < 8; ++b) e.process(l.data(), r.data(), 512, nullptr, 0);
+    gCountAllocs = false;
+    CHECK(gAllocs == 0, "%d allocations in process() with workers", int(gAllocs));
+}
+
 static void testNoAllocation() {
     std::printf("[realtime] no allocation inside process()\n");
     Engine e;
@@ -790,6 +833,113 @@ static void testStateAndParams() {
     CHECK(!b.setState("{\"schema\":99,\"params\":{}}"), "newer schema accepted");
 }
 
+// Radiation band: the bank's broadband ripple is flattened at every quality,
+// and the radiation EQ does what its fields say.
+static void testRadiation() {
+    std::printf("[radiation] bank flatness, radiation EQ\n");
+    using Cd = std::complex<double>;
+    auto env = [](const CaseSpec& cs, double f) {
+        const double hp = f / std::sqrt(f * f + cs.radHpHz * cs.radHpHz);
+        return hp / std::sqrt(1.0 + std::pow(f / cs.radLpHz, 2.0 * cs.radLpOrder));
+    };
+    for (int variant = 0; variant < 2; ++variant) {
+        InstrumentDesc d = makeConcertGrand();
+        if (variant == 1) { d.caseSpec.radHpHz = 45; d.caseSpec.radLpHz = 5000; d.caseSpec.radLpOrder = 3; }
+        const CaseSpec& cs = d.caseSpec;
+        for (int q = 0; q < 3; ++q) {
+            OutputDesignParams p;
+            p.fs = kFs;
+            p.quality = Quality(q);
+            OutputCoeffs c;
+            designOutput(d, p, c);
+            // power each input zone sends to all sources (bank + bass path) per
+            // third octave from the bank's start to 8 kHz, against the envelope
+            double worst = 0, ss = 0;
+            int n = 0;
+            for (int a = 0; a < kNumZones; ++a) {
+                std::vector<double> rel;
+                for (double fc = cs.highBandLoHz * std::pow(2.0, 1.0 / 6); fc < 8000; fc *= std::pow(2.0, 1.0 / 3)) {
+                    double pw = 0, pt = 0;
+                    for (int g = 0; g < 16; ++g) {
+                        const double f = fc * std::pow(2.0, (g - 7.5) / 48.0);
+                        const Cd zi = std::polar(1.0, -2 * kPi * f / kFs);
+                        const Cd lp = (1.0 - double(c.bassLpA)) / (1.0 - double(c.bassLpA) * zi);
+                        const Cd hp = 1.0 - (1.0 - double(c.bassHpA)) / (1.0 - double(c.bassHpA) * zi);
+                        for (int b = 0; b < kNumZones; ++b) {
+                            Cd H = b == a ? double(c.bassGain) * lp * hp * hp : Cd(0);
+                            for (int j = 0; j < c.numSections; ++j)
+                                H += double(c.bankIn[j][a]) * c.bankOut[j][b] * double(c.bankB[j]) * (1.0 - zi * zi) /
+                                     (1.0 + double(c.bankA1[j]) * zi + double(c.bankA2[j]) * zi * zi);
+                            pw += std::norm(H);
+                        }
+                        pt += env(cs, f) * env(cs, f);
+                    }
+                    rel.push_back(10 * std::log10(pw / pt));
+                }
+                double m = 0;
+                for (double v : rel) m += v / double(rel.size());
+                for (double v : rel) { worst = std::max(worst, std::fabs(v - m)); ss += (v - m) * (v - m); ++n; }
+            }
+            const double rms = std::sqrt(ss / n);
+            std::printf("  corners %s, quality %d: third-octave ripple rms %.2f dB, max %.1f dB\n",
+                        variant ? "45 Hz / 5 kHz / 3" : "default", q, rms, worst);
+            CHECK(rms < 1.0 && worst < 3.5, "bank ripple rms %.2f max %.1f dB (quality %d)", rms, worst, q);
+        }
+    }
+    // EQ design: unity when off, the set gain at a band's centre, -3 dB at the high-pass corner
+    auto eqDb = [](const OutputCoeffs& c, double f) {
+        const Cd zi = std::polar(1.0, -2 * kPi * f / kFs);
+        Cd H = 1;
+        for (int e = 0; e < c.eqN; ++e)
+            H *= (c.eqB[e][0] + c.eqB[e][1] * zi + c.eqB[e][2] * zi * zi) / (1.0 + c.eqA[e][0] * zi + c.eqA[e][1] * zi * zi);
+        return 20 * std::log10(std::abs(H));
+    };
+    {
+        InstrumentDesc d = makeConcertGrand();
+        OutputDesignParams p;
+        p.fs = kFs;
+        OutputCoeffs c;
+        designOutput(d, p, c);
+        CHECK(c.eqN == 0, "EQ should be off by default (%d sections)", c.eqN);
+        d.caseSpec.eqDb[2] = 6.0;  // 125 Hz
+        designOutput(d, p, c);
+        CHECK(std::fabs(eqDb(c, 125.0) - 6.0) < 0.01, "peaking gain at 125 Hz: %.3f dB", eqDb(c, 125.0));
+        CHECK(std::fabs(eqDb(c, 2000.0)) < 0.1, "peaking at 125 Hz leaks %.2f dB to 2 kHz", eqDb(c, 2000.0));
+        d.caseSpec.eqDb[2] = 0.0;
+        d.caseSpec.eqHpHz = 55.0;
+        designOutput(d, p, c);
+        CHECK(std::fabs(eqDb(c, 55.0) + 3.01) < 0.05, "high-pass at its corner: %.2f dB", eqDb(c, 55.0));
+        CHECK(std::fabs(eqDb(c, 27.5) + 24.1) < 0.3, "4th-order high-pass one octave down: %.2f dB", eqDb(c, 27.5));
+        std::printf("  EQ: +6 dB band at 125 Hz -> %.2f dB; high-pass 55 Hz: %.2f dB at 55 Hz, %.1f dB at 27.5 Hz\n",
+                    6.0, eqDb(c, 55.0), eqDb(c, 27.5));
+    }
+    // in the engine: +12 dB at 1 kHz raises that octave of a chord, leaves 125 Hz
+    {
+        Score chord;
+        for (int nn : {48, 55, 60, 64, 67, 72}) chord.note(0.05, nn, 100, 0.8);
+        auto run = [&](double g1k) {
+            InstrumentDesc d = makeConcertGrand();
+            d.caseSpec.eqDb[5] = g1k;
+            Engine e;
+            e.setInstrument(d);
+            e.prepare(kFs, 128);
+            std::vector<float> L, R;
+            render(e, chord, 1.0, L, R);
+            return spectrum(mono(L, R), size_t(0.1 * kFs), size_t(0.8 * kFs), 65536, kFs);
+        };
+        const Spectrum a = run(0.0), b = run(12.0);
+        auto band = [](const Spectrum& s, double lo, double hi) {
+            double pw = 0;
+            for (size_t i = size_t(lo / s.binHz); i <= size_t(hi / s.binHz); ++i) pw += std::pow(10.0, s.db[i] / 10);
+            return 10 * std::log10(pw);
+        };
+        const double d1k = band(b, 890, 1120) - band(a, 890, 1120), d125 = band(b, 110, 140) - band(a, 110, 140);
+        std::printf("  engine with +12 dB at 1 kHz: %+.1f dB at 0.9-1.1 kHz, %+.2f dB at 110-140 Hz\n", d1k, d125);
+        CHECK(d1k > 11.0 && d1k < 12.5, "EQ band in the engine: %+.1f dB", d1k);
+        CHECK(std::fabs(d125) < 0.3, "EQ leaks %+.2f dB to 125 Hz", d125);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string only;
     for (int i = 1; i < argc; ++i) {
@@ -806,7 +956,8 @@ int main(int argc, char** argv) {
         {"output", testOutputChain},    {"noise", testActionNoise},
         {"duplex", testDuplex},         {"midi", testMidiFile},
         {"instrument", testInstrumentFile},
-        {"polarisation", testPolarisation},
+        {"polarisation", testPolarisation}, {"radiation", testRadiation},
+        {"workers", testWorkers},
     };
     for (const T& t : tests)
         if (only.empty() || only == t.name) t.fn();

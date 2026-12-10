@@ -99,6 +99,12 @@ struct CaseSpec {
     // directly with the gain bassGain: the modal low band alone (monopole
     // weights) leaves the bass partials 15-30 dB short.
     double radHpHz = 60, radLpHz = 7000, radLpOrder = 1.0, bassGain = 2.0;
+    // Radiation EQ, fitted to a recording (refcompare.py eq): peaking filters
+    // one octave wide at 31.25 Hz * 2^i (dB), and a 4th-order Butterworth
+    // high-pass at eqHpHz (0 = off). It filters the stereo output; the whole
+    // radiation path is linear, so that equals filtering every source.
+    double eqDb[kNumEqBands] = {};
+    double eqHpHz = 0;
     unsigned seed = 0xca5e0123u;
 };
 

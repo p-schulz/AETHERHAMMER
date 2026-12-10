@@ -104,6 +104,91 @@ double radEnvelope(const CaseSpec& cs, double f) {
     return hp * lp;
 }
 
+// Response of bank section j at frequency f.
+std::complex<double> sectionResponse(const OutputCoeffs& out, int j, double f, double fs) {
+    const std::complex<double> zi = std::polar(1.0, -2 * kPi * f / fs);
+    return double(out.bankB[j]) * (1.0 - zi * zi) / (1.0 + double(out.bankA1[j]) * zi + double(out.bankA2[j]) * zi * zi);
+}
+
+// Flattens the bank's broadband ripple. Per third octave, the power that one
+// input zone sends to all zone sources, the bass path's tail included, follows the envelope: each section's
+// input weight from that zone is scaled by the correction of its band
+// (interpolated between band centres), a few times over because neighbouring
+// sections overlap. The colouring inside a band (peaks and notches on single
+// partials) stays. Without this the random layout left a ripple of up to
+// +-9 dB per third octave that depended on the seed, the bank's start and the
+// quality setting, and so could not be calibrated. Each zone's total power is
+// kept.
+void flattenBank(const CaseSpec& cs, double fs, double fLo, double fHi, const std::vector<double>& secHz,
+                 OutputCoeffs& out) {
+    const int Ns = out.numSections;
+    const double oct = std::log2(fHi / fLo);
+    const int nb = std::max(1, int(std::lround(3.0 * oct)));
+    constexpr int kPerBand = 16;
+    const int G = nb * kPerBand;
+    std::vector<std::complex<double>> h(static_cast<size_t>(G) * static_cast<size_t>(Ns));
+    std::vector<std::complex<double>> hBass(static_cast<size_t>(G));
+    std::vector<double> T(static_cast<size_t>(G));
+    for (int g = 0; g < G; ++g) {
+        const double f = fLo * std::pow(2.0, (g + 0.5) * oct / G);
+        const double e = radEnvelope(cs, f);
+        T[size_t(g)] = e * e;
+        // bass path (Output.cpp): one-pole low-pass at the bank's start, two one-pole high-passes
+        const std::complex<double> zi = std::polar(1.0, -2 * kPi * f / fs);
+        const std::complex<double> lp = (1.0 - double(out.bassLpA)) / (1.0 - double(out.bassLpA) * zi);
+        const std::complex<double> hp = 1.0 - (1.0 - double(out.bassHpA)) / (1.0 - double(out.bassHpA) * zi);
+        hBass[size_t(g)] = double(out.bassGain) * lp * hp * hp;
+        for (int j = 0; j < Ns; ++j) h[size_t(g) * size_t(Ns) + size_t(j)] = sectionResponse(out, j, f, fs);
+    }
+    double sT = 0;
+    std::vector<double> TB(static_cast<size_t>(nb), 0.0);
+    for (int g = 0; g < G; ++g) {
+        TB[size_t(g / kPerBand)] += T[size_t(g)];
+        sT += T[size_t(g)];
+    }
+    // power per grid point that zone a sends to all sources
+    auto power = [&](int a, std::vector<double>& P) {
+        double sum = 0;
+        for (int g = 0; g < G; ++g) {
+            const std::complex<double>* hg = &h[size_t(g) * size_t(Ns)];
+            double pw = 0;
+            for (int b = 0; b < kNumZones; ++b) {
+                std::complex<double> H = 0;
+                for (int j = 0; j < Ns; ++j) H += double(out.bankIn[j][a]) * double(out.bankOut[j][b]) * hg[j];
+                if (b == a) H += hBass[size_t(g)];
+                pw += std::norm(H);
+            }
+            P[size_t(g)] = pw;
+            sum += pw;
+        }
+        return sum;
+    };
+    std::vector<double> P(static_cast<size_t>(G)), PB(static_cast<size_t>(nb)), logC(static_cast<size_t>(nb));
+    for (int a = 0; a < kNumZones; ++a) {
+        const double sP0 = power(a, P);
+        if (!(sP0 > 0)) continue;
+        std::vector<double> total(static_cast<size_t>(Ns), 1.0);
+        for (int it = 0; it < 12; ++it) {
+            const double sP = it == 0 ? sP0 : power(a, P);
+            std::fill(PB.begin(), PB.end(), 0.0);
+            for (int g = 0; g < G; ++g) PB[size_t(g / kPerBand)] += P[size_t(g)];
+            for (int k = 0; k < nb; ++k)
+                logC[size_t(k)] = std::clamp(0.5 * std::log((TB[size_t(k)] / sT) / std::max(PB[size_t(k)] / sP, 1e-30)),
+                                             -0.7, 0.7);
+            for (int j = 0; j < Ns; ++j) {
+                const double x = std::clamp(std::log2(secHz[size_t(j)] / fLo) * nb / oct - 0.5, 0.0, nb - 1.0);
+                const int k0 = std::min(int(x), nb - 1), k1 = std::min(k0 + 1, nb - 1);
+                const double c = std::exp(logC[size_t(k0)] + (x - k0) * (logC[size_t(k1)] - logC[size_t(k0)]));
+                const double t = std::clamp(total[size_t(j)] * c, 0.125, 8.0); // at most +-12 dB in all
+                out.bankIn[j][a] = float(out.bankIn[j][a] * t / total[size_t(j)]);
+                total[size_t(j)] = t;
+            }
+        }
+        const double s = std::sqrt(sP0 / std::max(power(a, P), 1e-30));
+        for (int j = 0; j < Ns; ++j) out.bankIn[j][a] = float(out.bankIn[j][a] * s);
+    }
+}
+
 void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& out) {
     const double fLo = cs.highBandLoHz, fHi = std::min(cs.highBandHiHz, 0.45 * p.fs);
     // Sections per octave by quality (5.3 / 8 / 10.7): a sparser bank colours
@@ -113,8 +198,10 @@ void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& o
     out.numSections = Ns;
     const double ratio = std::pow(fHi / fLo, 1.0 / (Ns - 1));
     Rng rng(cs.seed);
+    std::vector<double> secHz(static_cast<size_t>(Ns));
     for (int j = 0; j < Ns; ++j) {
         const double f = fLo * std::pow(ratio, j) * (1.0 + 0.15 * (ratio - 1) * rng.bipolar());
+        secHz[size_t(j)] = f;
         const double bw = 0.9 * f * (ratio - 1.0);
         const double r = std::exp(-kPi * bw / p.fs);
         const double th = 2 * kPi * f / p.fs;
@@ -138,13 +225,8 @@ void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& o
         double eH = 0, eT = 0;
         for (int g = 0; g < 400; ++g) {
             const double f = fLo * std::pow(fHi / fLo, g / 399.0);
-            const std::complex<double> zi = std::polar(1.0, -2 * kPi * f / p.fs);
             std::complex<double> H = 0;
-            for (int j = 0; j < Ns; ++j) {
-                const std::complex<double> hj = double(out.bankB[j]) * (1.0 - zi * zi) /
-                                                (1.0 + double(out.bankA1[j]) * zi + double(out.bankA2[j]) * zi * zi);
-                H += double(out.bankIn[j][z]) * out.bankOut[j][z] * hj;
-            }
+            for (int j = 0; j < Ns; ++j) H += double(out.bankIn[j][z]) * out.bankOut[j][z] * sectionResponse(out, j, f, p.fs);
             eH += std::norm(H);
             eT += radEnvelope(cs, f) * radEnvelope(cs, f);
         }
@@ -158,6 +240,35 @@ void designBank(const CaseSpec& cs, const OutputDesignParams& p, OutputCoeffs& o
     out.bassGain = bass ? float(cs.bassGain) : 0.0f;
     out.bassLpA = float(onePoleA(fLo, p.fs));
     out.bassHpA = float(onePoleA(cs.radHpHz, p.fs));
+    flattenBank(cs, p.fs, fLo, fHi, secHz, out);
+}
+
+// Radiation EQ: RBJ peaking sections one octave wide (Q = 1/(2 sinh(ln2/2)))
+// and a 4th-order Butterworth high-pass as two RBJ high-pass sections.
+// tools/python/refcompare.py mirrors these formulas to fit the gains.
+void designEq(const CaseSpec& cs, double fs, OutputCoeffs& out) {
+    int n = 0;
+    auto add = [&](double b0, double b1, double b2, double a0, double a1, double a2) {
+        out.eqB[n][0] = b0 / a0; out.eqB[n][1] = b1 / a0; out.eqB[n][2] = b2 / a0;
+        out.eqA[n][0] = a1 / a0; out.eqA[n][1] = a2 / a0;
+        ++n;
+    };
+    const double q = 1.0 / (2.0 * std::sinh(std::log(2.0) / 2.0));
+    for (int i = 0; i < kNumEqBands; ++i) {
+        const double g = std::clamp(cs.eqDb[i], -24.0, 24.0);
+        const double f = 31.25 * std::pow(2.0, i);
+        if (std::fabs(g) < 1e-3 || f >= 0.45 * fs) continue;
+        const double A = std::pow(10.0, g / 40.0), w = 2 * kPi * f / fs, al = std::sin(w) / (2 * q), c = std::cos(w);
+        add(1 + al * A, -2 * c, 1 - al * A, 1 + al / A, -2 * c, 1 - al / A);
+    }
+    if (cs.eqHpHz > 0) {
+        const double w = 2 * kPi * std::min(cs.eqHpHz, 0.45 * fs) / fs, c = std::cos(w);
+        for (const double qs : {0.54119610014619698, 1.3065629648763766}) {
+            const double al = std::sin(w) / (2 * qs);
+            add((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al);
+        }
+    }
+    out.eqN = n;
 }
 
 void designCase(const CaseSpec& cs, double fs, OutputCoeffs& out) {
@@ -279,6 +390,7 @@ void designOutput(const InstrumentDesc& d, const OutputDesignParams& p, OutputCo
     const double fs = p.fs;
     designBank(cs, p, out);
     designCase(cs, fs, out);
+    designEq(cs, fs, out);
 
     // ---- geometry ---------------------------------------------------------
     Geometry g;

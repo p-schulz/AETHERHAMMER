@@ -34,6 +34,7 @@ static void usage() {
         "  --subblock N            bridge bus delay (default 8)\n"
         "  --modal-from KEY        first key (0..88) using modal strings (default 64)\n"
         "  --rigid                 rigid bridge, no soundboard (test mode)\n"
+        "  --workers N             extra threads for the string update (default 0; same output)\n"
         "  --param SYMBOL=VALUE    set a macro parameter (repeatable)\n"
         "  --instrument FILE.json  instrument override file (see core/include/aether/InstrumentFile.h)\n"
         "  --dump                  print the per-key design table and exit\n"
@@ -77,6 +78,7 @@ int main(int argc, char** argv) {
         else if (a == "--subblock") opt.subBlock = std::atoi(next().c_str());
         else if (a == "--modal-from") opt.modalFromKey = std::atoi(next().c_str());
         else if (a == "--rigid") opt.rigidBridge = true;
+        else if (a == "--workers") opt.workers = std::atoi(next().c_str());
         else if (a == "--dump") dump = true;
         else if (a == "--dump-json") dumpJson = next();
         else if (a == "--instrument") instrumentFile = next();

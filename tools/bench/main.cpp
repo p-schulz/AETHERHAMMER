@@ -3,6 +3,7 @@
 // --cpu-ghz 1.5 (or the overclocked value) to also get cycles per sample.
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -44,8 +45,8 @@ Score makeScenario(const std::string& name, double seconds) {
 
 int main(int argc, char** argv) {
     double fs = 48000, seconds = 10, ghz = 0;
-    int block = 128, subBlock = 8, modalFrom = 64;
-    bool horizontal = true;
+    int block = 128, subBlock = 8, modalFrom = 64, workers = 0, spinUs = 300;
+    bool horizontal = true, realtime = false;
     std::string only;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -58,10 +59,15 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-ghz") ghz = std::atof(next().c_str());
         else if (a == "--scenario") only = next();
         else if (a == "--one-plane") horizontal = false;
-        else { std::puts("usage: aether-bench [--fs HZ] [--seconds S] [--block N] [--subblock N] [--modal-from KEY] [--cpu-ghz G] [--scenario idle|typical|worst] [--one-plane]"); return 0; }
+        else if (a == "--workers") workers = std::atoi(next().c_str());
+        else if (a == "--realtime") realtime = true;
+        else if (a == "--worker-spin-us") spinUs = std::atoi(next().c_str());
+        else { std::puts("usage: aether-bench [--fs HZ] [--seconds S] [--block N] [--subblock N] [--modal-from KEY] [--cpu-ghz G] [--scenario idle|typical|worst] [--one-plane] [--workers N] [--worker-spin-us US] [--realtime]"); return 0; }
     }
-    std::printf("fs %.0f Hz, block %d, sub-block %d, modal from key %d, %.0f s per run, %s\n", fs, block, subBlock,
-                modalFrom, seconds, horizontal ? "two string planes" : "one string plane");
+    std::printf("fs %.0f Hz, block %d, sub-block %d, modal from key %d, %.0f s per run, %s, %d worker thread%s\n", fs, block,
+                subBlock, modalFrom, seconds, horizontal ? "two string planes" : "one string plane", workers,
+                workers == 1 ? "" : "s");
+    if (workers > 0) std::puts("(load = wall time of process() on the audio thread per block; the workers' spinning is not counted)");
     std::printf("%-8s %-8s %9s %9s %9s %10s %9s %8s%s\n", "quality", "scenario", "load %", "p99 blk %", "max blk %", "ns/sample", "strings", "resets",
                 ghz > 0 ? "  cycles/sample" : "");
     const char* qn[] = {"eco", "standard", "high"};
@@ -74,6 +80,8 @@ int main(int argc, char** argv) {
             opt.subBlock = subBlock;
             opt.modalFromKey = modalFrom;
             opt.horizontal = horizontal;
+            opt.workers = workers;
+            opt.workerSpinUs = spinUs;
             eng.prepare(fs, block, opt);
             Score score = makeScenario(sc, seconds);
             score.sort();
@@ -86,7 +94,12 @@ int main(int argc, char** argv) {
             double maxAt = 0;
             std::vector<double> times;
             times.reserve(total / size_t(block) + 1);
+            const auto start = std::chrono::steady_clock::now();
             for (size_t pos = 0; pos + size_t(block) <= total; pos += size_t(block)) {
+                // --realtime: one block per block period, as a host calls it (idle workers fall asleep in between)
+                if (realtime)
+                    std::this_thread::sleep_until(start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                                              std::chrono::duration<double>(double(pos) / fs)));
                 evs.clear();
                 while (ei < score.events.size() && size_t(score.events[ei].time * fs) < pos + size_t(block)) {
                     Event e = score.events[ei].ev;
