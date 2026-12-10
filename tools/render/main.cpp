@@ -36,7 +36,8 @@ static void usage() {
         "  --rigid                 rigid bridge, no soundboard (test mode)\n"
         "  --workers N             extra threads for the string update (default 0; same output)\n"
         "  --param SYMBOL=VALUE    set a macro parameter (repeatable)\n"
-        "  --instrument FILE.json  instrument override file (see core/include/aether/InstrumentFile.h)\n"
+        "  --instrument FILE.json  instrument override file (see core/include/aether/InstrumentFile.h);\n"
+        "                          \"calibrated\" uses the compiled-in instruments/calibrated_grand.json\n"
         "  --dump                  print the per-key design table and exit\n"
         "  --dump-json FILE        write the per-key model values (JSON) and exit\n");
 }
@@ -94,7 +95,9 @@ int main(int argc, char** argv) {
     if (!instrumentFile.empty()) {
         InstrumentDesc d = makeConcertGrand();
         std::string err;
-        if (!loadInstrumentFile(instrumentFile, d, &err)) {
+        const bool ok = instrumentFile == "calibrated" ? applyInstrumentOverride(d, calibratedGrandJson(), &err)
+                                                       : loadInstrumentFile(instrumentFile, d, &err);
+        if (!ok) {
             std::fprintf(stderr, "%s: %s\n", instrumentFile.c_str(), err.c_str());
             return 1;
         }

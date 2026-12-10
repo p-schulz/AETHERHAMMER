@@ -675,6 +675,13 @@ static void testMidiFile() {
 static void testInstrumentFile() {
     std::printf("[instrument] override file\n");
     const InstrumentDesc base = makeConcertGrand();
+    {   // the compiled-in calibration (the plugin's default instrument)
+        InstrumentDesc cal = base;
+        std::string e;
+        CHECK(applyInstrumentOverride(cal, calibratedGrandJson(), &e), "calibrated grand rejected: %s", e.c_str());
+        CHECK(cal.caseSpec.radLpHz != base.caseSpec.radLpHz && cal.keys[63].hammer.mass != base.keys[63].hammer.mass,
+              "calibrated grand changes nothing");
+    }
     InstrumentDesc d = base;
     std::string err;
     const char* doc = R"({

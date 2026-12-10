@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1016" viewBox="0 0 1280 1016" font-family="Helvetica, Arial, sans-serif">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#495057"/></marker><style>.h{font-size:22px;font-weight:700;fill:#212529}.s{font-size:16px;font-weight:700;fill:#212529}.t{font-size:13.5px;font-weight:700;fill:#212529}.b{font-size:12.5px;fill:#343a40}.g{fill:#6c757d}.l{font-size:11.5px;fill:#495057;font-style:italic}</style></defs>
+<rect x="0" y="0" width="1280" height="1016" fill="#ffffff"/>
+<text x="30" y="40" class="h">AETHERHAMMER: how a key press becomes sound</text>
+<text x="30" y="62" class="b g">One coupled physical model, computed in sub-blocks of 8 samples. Nothing is sampled; beats, inharmonicity, two-stage decay and sympathetic resonance come out of the model.</text>
+<text x="30" y="100" class="s">Signal path (audio thread)</text>
+<text x="30" y="118" class="b g">solid arrows: audio-rate signals; the board feeds back into every string</text>
+<rect x="30" y="136" width="140" height="102" rx="8" fill="#f1f3f5" stroke="#868e96" stroke-width="1.6"/>
+<text x="42" y="161" class="t">Keys and pedals</text>
+<text x="42" y="179" class="b">MIDI note on / off,</text>
+<text x="42" y="195" class="b">velocity, release</text>
+<text x="42" y="211" class="b">velocity, sustain,</text>
+<text x="42" y="227" class="b">una corda</text>
+<rect x="215" y="136" width="215" height="118" rx="8" fill="#fff4e6" stroke="#e8590c" stroke-width="1.6"/>
+<text x="227" y="161" class="t">Hammer, one per key</text>
+<text x="227" y="179" class="b">Stulov felt: nonlinear,</text>
+<text x="227" y="195" class="b">hysteretic; mass, stiffness,</text>
+<text x="227" y="211" class="b">exponent per key; solved</text>
+<text x="227" y="227" class="b">implicitly with the string;</text>
+<text x="227" y="243" class="b">velocity curve: MIDI → m/s</text>
+<rect x="475" y="136" width="340" height="166" rx="8" fill="#fff4e6" stroke="#e8590c" stroke-width="1.6"/>
+<text x="487" y="161" class="t">Strings: 88 choruses, 230 strings</text>
+<text x="487" y="179" class="b">A0–B5: digital waveguides (fractional delay,</text>
+<text x="487" y="195" class="b">loss filter, 2–8 dispersion allpasses)</text>
+<text x="487" y="211" class="b">C6–C8: modal, up to 24 modes per string</text>
+<text x="487" y="227" class="b">1–3 strings per key, detuned unisons</text>
+<text x="487" y="243" class="b">two planes: vertical drives the bridge,</text>
+<text x="487" y="259" class="b">horizontal gives the aftersound</text>
+<text x="487" y="275" class="b">dampers, half pedal, duplex rear segments</text>
+<text x="487" y="291" class="b">optional worker threads (same output)</text>
+<rect x="905" y="136" width="345" height="150" rx="8" fill="#ebfbee" stroke="#2f9e44" stroke-width="1.6"/>
+<text x="917" y="161" class="t">Bridge and soundboard</text>
+<text x="917" y="179" class="b">4 bridge zones; orthotropic plate modes</text>
+<text x="917" y="195" class="b">(low band); every sub-block the strings</text>
+<text x="917" y="211" class="b">see the board's predicted response</text>
+<text x="917" y="227" class="b">→ two-stage decay of unisons, coupling</text>
+<text x="917" y="243" class="b">between keys, sympathetic resonance</text>
+<text x="917" y="259" class="b">(undamped strings wake when the board</text>
+<text x="917" y="275" class="b">drives them)</text>
+<line x1="170" y1="187.0" x2="215" y2="195.0" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="430" y1="195.0" x2="475" y2="219.0" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<text x="452.5" y="199.0" class="l" text-anchor="middle">felt</text>
+<line x1="815" y1="186" x2="905" y2="186" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<text x="860.0" y="178.0" class="l" text-anchor="middle">bridge force</text>
+<line x1="905" y1="256" x2="815" y2="256" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<text x="860.0" y="274.0" class="l" text-anchor="middle">board velocity</text>
+<rect x="30" y="330" width="260" height="102" rx="8" fill="#f1f3f5" stroke="#868e96" stroke-width="1.6"/>
+<text x="42" y="355" class="t">Action noises</text>
+<text x="42" y="373" class="b">finger on key, key bed, back check,</text>
+<text x="42" y="389" class="b">pedal thump and rumble,</text>
+<text x="42" y="405" class="b">damper kick and friction</text>
+<text x="42" y="421" class="b">→ into case, board or strings</text>
+<path d="M 100 238 L 100 330" fill="none" stroke="#868e96" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+<text x="108" y="278" class="l" text-anchor="start">trigger</text>
+<rect x="320" y="330" width="210" height="86" rx="8" fill="#e7f5ff" stroke="#1c7ed6" stroke-width="1.6"/>
+<text x="332" y="355" class="t">Board low band</text>
+<text x="332" y="373" class="b">plate modes radiate from the</text>
+<text x="332" y="389" class="b">4 zones (monopole and</text>
+<text x="332" y="405" class="b">dipole weights); board level</text>
+<rect x="550" y="330" width="200" height="70" rx="8" fill="#e7f5ff" stroke="#1c7ed6" stroke-width="1.6"/>
+<text x="562" y="355" class="t">Bass path</text>
+<text x="562" y="373" class="b">each zone's bridge force,</text>
+<text x="562" y="389" class="b">radHpHz … 250 Hz</text>
+<rect x="770" y="330" width="300" height="102" rx="8" fill="#e7f5ff" stroke="#1c7ed6" stroke-width="1.6"/>
+<text x="782" y="355" class="t">Radiation bank, 250 Hz–16 kHz</text>
+<text x="782" y="373" class="b">32/48/64 resonators (by quality) colour</text>
+<text x="782" y="389" class="b">single partials; flat per third octave;</text>
+<text x="782" y="405" class="b">envelope: high-pass radHpHz,</text>
+<text x="782" y="421" class="b">low-pass radLpHz / radLpOrder</text>
+<rect x="1090" y="330" width="160" height="86" rx="8" fill="#e7f5ff" stroke="#1c7ed6" stroke-width="1.6"/>
+<text x="1102" y="355" class="t">Case and rim</text>
+<text x="1102" y="373" class="b">6 resonant modes,</text>
+<text x="1102" y="389" class="b">driven by the board</text>
+<text x="1102" y="405" class="b">and action noises</text>
+<path d="M 945 286 L 945 317 L 425 317 L 425 330" fill="none" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<path d="M 945 317 L 650 317 L 650 330" fill="none" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<path d="M 945 317 L 945 330" fill="none" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<text x="953" y="303" class="l">zone forces and velocities</text>
+<path d="M 1170 286 L 1170 330" fill="none" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="320" y="470" width="930" height="34" rx="8" fill="#e7f5ff" stroke="#1c7ed6" stroke-width="1.6"/>
+<text x="785" y="492" class="t" text-anchor="middle">4 radiating zone sources + 1 case source (positions on the instrument)</text>
+<line x1="425.0" y1="416" x2="425.0" y2="470" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="650.0" y1="400" x2="650.0" y2="470" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="920.0" y1="432" x2="920.0" y2="470" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="1170.0" y1="416" x2="1170.0" y2="470" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<rect x="320" y="548" width="340" height="102" rx="8" fill="#f3f0ff" stroke="#7048e8" stroke-width="1.6"/>
+<text x="332" y="573" class="t">Lid and microphones</text>
+<text x="332" y="591" class="b">lid closed / half / open: mirror plane with</text>
+<text x="332" y="607" class="b">rim diffraction and transmission; floor image;</text>
+<text x="332" y="623" class="b">4 presets: Player, AB close, ORTF, Hall far;</text>
+<text x="332" y="639" class="b">per-path delay and 1/r, directivity</text>
+<rect x="690" y="548" width="260" height="86" rx="8" fill="#f3f0ff" stroke="#7048e8" stroke-width="1.6"/>
+<text x="702" y="573" class="t">Room</text>
+<text x="702" y="591" class="b">first-order wall reflections,</text>
+<text x="702" y="607" class="b">8/16-line feedback delay network:</text>
+<text x="702" y="623" class="b">reverb time, room size</text>
+<rect x="980" y="548" width="270" height="86" rx="8" fill="#f3f0ff" stroke="#7048e8" stroke-width="1.6"/>
+<text x="992" y="573" class="t">Stereo out</text>
+<text x="992" y="591" class="b">mic pan, M/S width,</text>
+<text x="992" y="607" class="b">radiation EQ (instrument file),</text>
+<text x="992" y="623" class="b">output gain → L / R</text>
+<line x1="490" y1="504" x2="490" y2="548" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="660" y1="599.0" x2="690" y2="591.0" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<line x1="950" y1="591.0" x2="980" y2="591.0" stroke="#495057" stroke-width="1.8" marker-end="url(#ah)"/>
+<text x="30" y="700" class="s">Where the values come from</text>
+<text x="30" y="718" class="b g">dashed arrows: data, not audio</text>
+<rect x="30" y="740" width="300" height="96" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
+<text x="42" y="765" class="t">Built-in concert grand</text>
+<text x="42" y="783" class="b">anchor curves over the 88 keys</text>
+<text x="42" y="799" class="b">(core/src/Instrument.cpp): scale, hammers,</text>
+<text x="42" y="815" class="b">losses, dampers, board, case, radiation</text>
+<rect x="30" y="862" width="300" height="96" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
+<text x="42" y="887" class="t">Instrument calibration (JSON)</text>
+<text x="42" y="905" class="b">calibrated_grand.json, compiled into the</text>
+<text x="42" y="921" class="b">plugin and used by default; another file or</text>
+<text x="42" y="937" class="b">builtin via device.conf (instrument = …)</text>
+<rect x="370" y="740" width="300" height="96" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
+<text x="382" y="765" class="t">Device settings (device.conf)</text>
+<text x="382" y="783" class="b">per machine, not in the project: quality</text>
+<text x="382" y="799" class="b">ceiling, sub-block, modal split, worker</text>
+<text x="382" y="815" class="b">threads, instrument file</text>
+<rect x="370" y="862" width="300" height="96" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
+<text x="382" y="887" class="t">28 macro parameters</text>
+<text x="382" y="905" class="b">host-automatable, saved with the project;</text>
+<text x="382" y="921" class="b">defaults and program “Calibrated Grand”:</text>
+<text x="382" y="937" class="b">the values the calibration was fitted with</text>
+<rect x="720" y="760" width="260" height="132" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
+<text x="732" y="785" class="t">Coefficient design</text>
+<text x="732" y="803" class="b">control thread: string tables, dispersion</text>
+<text x="732" y="819" class="b">fits, modal sets, board modes, bank,</text>
+<text x="732" y="835" class="b">mic paths, room; redone when a rebuild</text>
+<text x="732" y="851" class="b">parameter changes, handed to the</text>
+<text x="732" y="867" class="b">audio thread without locks</text>
+<path d="M 330 788.0 L 350 788.0 L 350 849" fill="none" stroke="#495057" stroke-width="1.8" stroke-dasharray="5 4"/>
+<path d="M 330 910.0 L 350 910.0 L 350 849" fill="none" stroke="#495057" stroke-width="1.8" stroke-dasharray="5 4"/>
+<path d="M 670 788.0 L 695 788.0 L 695 849" fill="none" stroke="#495057" stroke-width="1.8" stroke-dasharray="5 4"/>
+<path d="M 670 910.0 L 695 910.0 L 695 849" fill="none" stroke="#495057" stroke-width="1.8" stroke-dasharray="5 4"/>
+<path d="M 350 849 L 720 849" fill="none" stroke="#495057" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+<path d="M 850 760 L 850 634" fill="none" stroke="#495057" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+<text x="858" y="670" class="l" text-anchor="start">coefficient sets</text>
+<rect x="1010" y="740" width="240" height="150" rx="8" fill="#fff9db" stroke="#f08c00" stroke-width="1.6"/>
+<text x="1022" y="765" class="t">Calibration (tools/python)</text>
+<text x="1022" y="783" class="b">record calibration/calibration.mid</text>
+<text x="1022" y="799" class="b">on the reference piano, then:</text>
+<text x="1022" y="815" class="b">measure.py: tuning, B, losses,</text>
+<text x="1022" y="831" class="b">dampers, decay, hammers</text>
+<text x="1022" y="847" class="b">refcompare.py: microphones,</text>
+<text x="1022" y="863" class="b">room, radiation corners, EQ</text>
+<path d="M 1160 890 L 1160 976 L 520.0 976 L 520.0 958" fill="none" stroke="#f08c00" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+<path d="M 1070 890 L 1070 998 L 180.0 998 L 180.0 958" fill="none" stroke="#f08c00" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+<text x="1060" y="971" class="l" text-anchor="end">fitted parameter values (plugin defaults)</text>
+<text x="1060" y="993" class="l" text-anchor="end">fitted instrument file</text>
+</svg>
