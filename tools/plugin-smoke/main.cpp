@@ -157,6 +157,8 @@ bool waitUntilReady(Runner& r, double timeoutSec) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s plugin.clap\n", argv[0]); return 2; }
+    // No device.conf: the plugin's own defaults (calibrated grand), whatever this machine has configured.
+    setenv("XDG_CONFIG_HOME", "/nonexistent-aetherhammer-smoke", 1);
     void* lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
     auto* entry = static_cast<const clap_plugin_entry_t*>(dlsym(lib, "clap_entry"));
@@ -181,6 +183,17 @@ int main(int argc, char** argv) {
         CHECK(std::strlen(info.name) <= 16, "name '%s' longer than 16 characters", info.name);
         if (!std::strcmp(info.name, "Quality")) qualityId = info.id;
         if (!std::strcmp(info.name, "Output Gain")) gainId = info.id;
+        // defaults of the calibrated grand (plugin/AetherPlugin.cpp, kCalibratedDefaults)
+        if (!std::strcmp(info.name, "Velocity Curve")) {
+            double v = 0;
+            params->get_value(plugin, info.id, &v);
+            std::printf("[defaults] Velocity Curve: default %.2f, value %.2f\n", info.default_value, v);
+            CHECK(std::fabs(info.default_value - 0.85) < 1e-6 && std::fabs(v - 0.85) < 1e-6,
+                  "Velocity Curve default %.3f, value %.3f (calibrated grand: 0.85)", info.default_value, v);
+        }
+        if (!std::strcmp(info.name, "Mic Distance"))
+            CHECK(std::fabs(info.default_value - 1.53) < 1e-6, "Mic Distance default %.3f (calibrated grand: 1.53)",
+                  info.default_value);
     }
     CHECK(nParams == 28, "expected 28 parameters, got %u", nParams);
     CHECK(qualityId != CLAP_INVALID_ID && gainId != CLAP_INVALID_ID, "Quality/Output Gain present");

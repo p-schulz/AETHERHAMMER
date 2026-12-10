@@ -110,10 +110,10 @@
 <text x="42" y="799" class="b">(core/src/Instrument.cpp): scale, hammers,</text>
 <text x="42" y="815" class="b">losses, dampers, board, case, radiation</text>
 <rect x="30" y="862" width="300" height="96" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
-<text x="42" y="887" class="t">Instrument file (optional, JSON)</text>
-<text x="42" y="905" class="b">overrides fields of the built-in grand,</text>
-<text x="42" y="921" class="b">e.g. calibrated_grand.json; set in</text>
-<text x="42" y="937" class="b">device.conf (instrument = …)</text>
+<text x="42" y="887" class="t">Instrument calibration (JSON)</text>
+<text x="42" y="905" class="b">calibrated_grand.json, compiled into the</text>
+<text x="42" y="921" class="b">plugin and used by default; another file or</text>
+<text x="42" y="937" class="b">builtin via device.conf (instrument = …)</text>
 <rect x="370" y="740" width="300" height="96" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
 <text x="382" y="765" class="t">Device settings (device.conf)</text>
 <text x="382" y="783" class="b">per machine, not in the project: quality</text>
@@ -121,9 +121,9 @@
 <text x="382" y="815" class="b">threads, instrument file</text>
 <rect x="370" y="862" width="300" height="96" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
 <text x="382" y="887" class="t">28 macro parameters</text>
-<text x="382" y="905" class="b">host-automatable, saved with the project:</text>
-<text x="382" y="921" class="b">velocity curve, tuning, lid, microphones,</text>
-<text x="382" y="937" class="b">room, board level, quality, noises …</text>
+<text x="382" y="905" class="b">host-automatable, saved with the project;</text>
+<text x="382" y="921" class="b">defaults and program “Calibrated Grand”:</text>
+<text x="382" y="937" class="b">the values the calibration was fitted with</text>
 <rect x="720" y="760" width="260" height="132" rx="8" fill="#f8f9fa" stroke="#495057" stroke-width="1.6"/>
 <text x="732" y="785" class="t">Coefficient design</text>
 <text x="732" y="803" class="b">control thread: string tables, dispersion</text>
@@ -148,6 +148,6 @@
 <text x="1022" y="863" class="b">room, radiation corners, EQ</text>
 <path d="M 1160 890 L 1160 976 L 520.0 976 L 520.0 958" fill="none" stroke="#f08c00" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah)"/>
 <path d="M 1070 890 L 1070 998 L 180.0 998 L 180.0 958" fill="none" stroke="#f08c00" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#ah)"/>
-<text x="1060" y="971" class="l" text-anchor="end">fitted parameter values (set them in the host)</text>
+<text x="1060" y="971" class="l" text-anchor="end">fitted parameter values (plugin defaults)</text>
 <text x="1060" y="993" class="l" text-anchor="end">fitted instrument file</text>
 </svg>

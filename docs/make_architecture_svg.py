@@ -140,15 +140,15 @@ yb = yB + 40
 CW = 300
 gr = box(30, yb, CW, "Built-in concert grand", ["anchor curves over the 88 keys", "(core/src/Instrument.cpp): scale, hammers,",
                                                  "losses, dampers, board, case, radiation"], "conf", h=96)
-ins = box(30, yb + 122, CW, "Instrument file (optional, JSON)", ["overrides fields of the built-in grand,",
-                                                                 "e.g. calibrated_grand.json; set in",
-                                                                 "device.conf (instrument = …)"], "conf", h=96)
+ins = box(30, yb + 122, CW, "Instrument calibration (JSON)", ["calibrated_grand.json, compiled into the",
+                                                               "plugin and used by default; another file or",
+                                                               "builtin via device.conf (instrument = …)"], "conf", h=96)
 dev = box(370, yb, CW, "Device settings (device.conf)", ["per machine, not in the project: quality",
                                                           "ceiling, sub-block, modal split, worker",
                                                           "threads, instrument file"], "conf", h=96)
-par = box(370, yb + 122, CW, "28 macro parameters", ["host-automatable, saved with the project:",
-                                                      "velocity curve, tuning, lid, microphones,",
-                                                      "room, board level, quality, noises …"], "conf", h=96)
+par = box(370, yb + 122, CW, "28 macro parameters", ["host-automatable, saved with the project;",
+                                                      "defaults and program \u201cCalibrated Grand\u201d:",
+                                                      "the values the calibration was fitted with"], "conf", h=96)
 des = box(720, yb + 20, 260, "Coefficient design", ["control thread: string tables, dispersion", "fits, modal sets, board modes, bank,",
                                                      "mic paths, room; redone when a rebuild", "parameter changes, handed to the",
                                                      "audio thread without locks"], "conf", h=132)
@@ -175,7 +175,7 @@ path(f"M {cal[0] + 150} {cb} L {cal[0] + 150} {r2b + 18} L {mid(par, 'b')[0]} {r
      None, color="#f08c00", dash=True)
 path(f"M {cal[0] + 60} {cb} L {cal[0] + 60} {r2b + 40} L {mid(ins, 'b')[0]} {r2b + 40} L {mid(ins, 'b')[0]} {r2b}",
      None, color="#f08c00", dash=True)
-out.append(f'<text x="{cal[0] + 50}" y="{r2b + 13}" class="l" text-anchor="end">fitted parameter values (set them in the host)</text>')
+out.append(f'<text x="{cal[0] + 50}" y="{r2b + 13}" class="l" text-anchor="end">fitted parameter values (plugin defaults)</text>')
 out.append(f'<text x="{cal[0] + 50}" y="{r2b + 35}" class="l" text-anchor="end">fitted instrument file</text>')
 
 H = r2b + 58

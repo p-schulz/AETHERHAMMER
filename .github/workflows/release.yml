@@ -116,7 +116,7 @@ jobs:
 
           Requires glibc 2.36 or newer (Debian 12, Raspberry Pi OS bookworm, Ubuntu 23.04 and newer). Unzip LV2 into `~/.lv2/` and VST3 into `~/.vst3/`. Quality ceiling, engine layout and an optional instrument file are set per device in `~/.config/aetherhammer/device.conf` (see the README).
 
-          `calibrated_grand.json` is the built-in grand fitted to a recording of `calibration/calibration.mid`: strings, decay, hammers and radiation. Save it, for example as `~/.config/aetherhammer/calibrated_grand.json`, and add `instrument = ~/.config/aetherhammer/calibrated_grand.json` to `device.conf`. It was fitted with Velocity Curve 0.85, Mic Preset ORTF, Mic Distance 1.53 m, Soundboard 1.01, Lid Open, Room on, Reverb Time 0.65 s and Room Size 0.20; its `comment` field repeats these.
+          The plugin plays the calibrated grand by default: the built-in grand fitted to a recording of `calibration/calibration.mid` (strings, decay, hammers and radiation), with the parameter values it was fitted with (program "Calibrated Grand"). `instrument = builtin` in `device.conf` plays the uncalibrated grand. `calibrated_grand.json` is the same calibration as a file, for `aether-render` and as a starting point for your own fits. `workers = N` in `device.conf` spreads the strings over N extra threads (same output).
           EOF
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

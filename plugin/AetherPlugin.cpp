@@ -4,8 +4,12 @@
 // coefficient sets whenever a "rebuild" parameter changes. The audio thread
 // only converts MIDI and calls Engine::process(): no allocation, no locks.
 //
+// The default instrument is the built-in grand with the compiled-in
+// calibration (instruments/calibrated_grand.json), and the parameter defaults
+// are the values it was fitted with.
+//
 // Device-dependent settings (quality ceiling, sub-block size, modal split,
-// worker threads)
+// worker threads, instrument)
 // are not part of the project state. They come from
 //   $XDG_CONFIG_HOME/aetherhammer/device.conf  (or ~/.config/aetherhammer/device.conf)
 // so a project saved on a laptop does not overload the uConsole.
@@ -40,7 +44,10 @@ struct DeviceConfig {
     int modalFromKey = 64;
     int workers = 0;      // extra threads for the string update
     int workerSpinUs = 300;
-    std::string instrument; // optional instrument override file (JSON)
+    // "calibrated" (default): the built-in grand with the compiled-in
+    // calibration (instruments/calibrated_grand.json); "builtin": the
+    // uncalibrated grand; anything else: path of an instrument file.
+    std::string instrument = "calibrated";
 };
 
 std::string trim(const std::string& s) {
@@ -80,7 +87,7 @@ DeviceConfig loadDeviceConfig() {
         } else if (k == "worker_spin_us") {
             cfg.workerSpinUs = std::clamp(std::atoi(v.c_str()), 0, 100000);
         } else if (k == "instrument") {
-            cfg.instrument = v;
+            cfg.instrument = v.empty() ? "calibrated" : v;
             if (!v.empty() && v[0] == '~')
                 if (const char* h = std::getenv("HOME")) cfg.instrument = std::string(h) + v.substr(1);
         }
@@ -89,14 +96,25 @@ DeviceConfig loadDeviceConfig() {
     return cfg;
 }
 
-// Factory programs: parameter overrides on top of the defaults.
+// Parameter defaults that go with the calibrated instrument: the values it was
+// fitted with (velocity curve of the hammer fit; microphones, room and board
+// level of the reference take). Without it the core's defaults apply.
 struct ProgramValue { ParamId id; float value; };
+const ProgramValue kCalibratedDefaults[] = {
+    {ParamId::VelocityCurve, 0.85f}, {ParamId::BoardLevel, 1.01f}, {ParamId::Lid, 2},       {ParamId::MicPreset, 2},
+    {ParamId::MicDistance, 1.53f},   {ParamId::RoomOn, 1},          {ParamId::RoomSize, 0.2f}, {ParamId::ReverbTime, 0.65f}};
+
+// Factory programs: parameter overrides on top of the defaults.
 struct Program { const char* name; ProgramValue values[8]; int count; };
 
 const Program kPrograms[] = {
+    {"Calibrated Grand", {{ParamId::VelocityCurve, 0.85f}, {ParamId::BoardLevel, 1.01f}, {ParamId::Lid, 2},
+                          {ParamId::MicPreset, 2}, {ParamId::MicDistance, 1.53f}, {ParamId::RoomOn, 1},
+                          {ParamId::RoomSize, 0.2f}, {ParamId::ReverbTime, 0.65f}}, 8},
     {"Concert Open",  {{ParamId::Lid, 2}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 3.0f}, {ParamId::RoomOn, 1},
                        {ParamId::RoomSize, 0.7f}, {ParamId::ReverbTime, 2.2f}}, 6},
-    {"Grand Half",    {{ParamId::Lid, 1}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 3.0f}, {ParamId::RoomOn, 1}}, 4},
+    {"Grand Half",    {{ParamId::Lid, 1}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 3.0f}, {ParamId::RoomOn, 1},
+                       {ParamId::RoomSize, 0.5f}, {ParamId::ReverbTime, 1.8f}}, 6},
     {"Grand Closed",  {{ParamId::Lid, 0}, {ParamId::MicPreset, 2}, {ParamId::MicDistance, 2.5f}, {ParamId::RoomOn, 1},
                        {ParamId::RoomSize, 0.3f}, {ParamId::ReverbTime, 1.0f}}, 6},
     {"Studio Close",  {{ParamId::Lid, 2}, {ParamId::MicPreset, 1}, {ParamId::MicDistance, 1.0f}, {ParamId::RoomOn, 0},
@@ -118,13 +136,20 @@ public:
     AetherPlugin()
         : Plugin(kNumParams, kNumPrograms, 1),
           device_(loadDeviceConfig()) {
-        for (int i = 0; i < kNumParams; ++i) requested_[i].store(aether::paramInfo(i).def);
-        if (!device_.instrument.empty()) {
+        if (device_.instrument != "builtin") {
             aether::InstrumentDesc d = aether::makeConcertGrand();
             std::string err;
-            if (aether::loadInstrumentFile(device_.instrument, d, &err)) engine_.setInstrument(d);
-            else std::fprintf(stderr, "AETHERHAMMER: instrument file ignored: %s\n", err.c_str());
+            const bool cal = device_.instrument == "calibrated";
+            const bool ok = cal ? aether::applyInstrumentOverride(d, aether::calibratedGrandJson(), &err)
+                                : aether::loadInstrumentFile(device_.instrument, d, &err);
+            if (ok) {
+                engine_.setInstrument(d);
+                calibrated_ = cal;
+            } else {
+                std::fprintf(stderr, "AETHERHAMMER: instrument %s ignored: %s\n", device_.instrument.c_str(), err.c_str());
+            }
         }
+        for (int i = 0; i < kNumParams; ++i) requested_[i].store(defaultValue(i));
         applyAllToEngine();
         control_ = std::thread([this] { controlLoop(); });
     }
@@ -148,7 +173,7 @@ protected:
     const char* getMaker() const override { return "AETHERHAMMER"; }
     const char* getHomePage() const override { return DISTRHO_PLUGIN_URI; }
     const char* getLicense() const override { return "MIT"; }
-    uint32_t getVersion() const override { return d_version(0, 1, 2); }
+    uint32_t getVersion() const override { return d_version(0, 1, 3); }
 
     // ---- parameters -------------------------------------------------------
     void initParameter(uint32_t index, Parameter& p) override {
@@ -160,7 +185,7 @@ protected:
         p.unit = info.unit;
         p.ranges.min = info.min;
         p.ranges.max = info.max;
-        p.ranges.def = info.def;
+        p.ranges.def = defaultValue(int(index));
         if (!info.implemented) p.description = "Reserved: no audible effect in this version.";
         if (info.steps > 1) p.hints |= kParameterIsInteger;
         auto setEnum = [&p](ParameterEnumerationValue* values, uint8_t count) {
@@ -200,7 +225,7 @@ protected:
 
     void loadProgram(uint32_t index) override {
         if (index >= uint32_t(kNumPrograms)) return;
-        for (int i = 0; i < kNumParams; ++i) requested_[i].store(aether::paramInfo(i).def);
+        for (int i = 0; i < kNumParams; ++i) requested_[i].store(defaultValue(i));
         const Program& pr = kPrograms[index];
         for (int i = 0; i < pr.count; ++i)
             requested_[int(pr.values[i].id)].store(aether::clampParam(pr.values[i].id, pr.values[i].value));
@@ -274,6 +299,14 @@ protected:
     }
 
 private:
+    // Default of parameter i: the calibrated instrument's fitted value, or the core's.
+    float defaultValue(int i) const {
+        if (calibrated_)
+            for (const ProgramValue& v : kCalibratedDefaults)
+                if (int(v.id) == i) return v.value;
+        return aether::paramInfo(i).def;
+    }
+
     void applyToEngine(int i) {
         float v = requested_[i].load(std::memory_order_relaxed);
         if (ParamId(i) == ParamId::Quality) v = std::min(v, float(device_.maxQuality));
@@ -298,6 +331,7 @@ private:
     }
 
     DeviceConfig device_;
+    bool calibrated_ = false;       // the compiled-in calibrated grand is playing
     aether::Engine engine_;
     std::atomic<float> requested_[kNumParams];
     aether::Event events_[kMaxEventsPerChunk];

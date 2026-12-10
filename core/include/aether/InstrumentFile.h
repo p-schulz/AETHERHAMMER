@@ -43,6 +43,12 @@ bool applyInstrumentOverride(InstrumentDesc& d, const std::string& json, std::st
 // Reads a file and applies it to d (normally makeConcertGrand()).
 bool loadInstrumentFile(const std::string& path, InstrumentDesc& d, std::string* err = nullptr);
 
+// instruments/calibrated_grand.json, compiled in: the built-in grand fitted to
+// the reference recording (README, "Calibration against the reference take").
+// An override document like any other: apply it to makeConcertGrand(). The
+// plugin's default instrument; the core and the tools keep the built-in grand.
+const char* calibratedGrandJson();
+
 // Inharmonicity coefficient of a key at its nominal equal-tempered pitch.
 double nominalB(const KeySpec& k);
 
