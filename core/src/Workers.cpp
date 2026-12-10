@@ -24,7 +24,6 @@ inline void cpuRelax() {
 #endif
 }
 
-constexpr auto kSpinBeforeSleep = std::chrono::microseconds(300);
 
 // The audio thread runs process() with denormals flushed to zero (Engine.cpp,
 // DenormalGuard). Workers must compute in the same mode, or a job's result
@@ -41,9 +40,10 @@ void flushDenormals() {
 
 } // namespace
 
-void WorkerPool::start(int workers) {
+void WorkerPool::start(int workers, int spinUs) {
     stop();
     quit_.store(false);
+    spin_ = std::chrono::microseconds(std::max(0, spinUs));
     for (int i = 0; i < workers; ++i) threads_.emplace_back([this, i] { loop(i + 1); });
 }
 
@@ -95,6 +95,13 @@ void WorkerPool::run(JobFn fn, void* ctx, int count) {
     while (done_.load(std::memory_order_acquire) < count) cpuRelax();
 }
 
+void WorkerPool::wake() {
+    if (threads_.empty() || sleepers_.load(std::memory_order_seq_cst) == 0) return;
+    gen_ = (gen_ + 1) & 0xFFFFFF;
+    ticket_.store(pack(gen_, 0, 0), std::memory_order_seq_cst); // a generation without jobs
+    ticket_.notify_all();
+}
+
 void WorkerPool::loop(int self) {
     using Clock = std::chrono::steady_clock;
     flushDenormals();
@@ -118,7 +125,7 @@ void WorkerPool::loop(int self) {
         cpuRelax();
         if (++spins < 256) continue;
         spins = 0;
-        if (Clock::now() - idleSince < kSpinBeforeSleep) continue;
+        if (Clock::now() - idleSince < spin_) continue;
         // Idle: sleep until the ticket changes. Registering first and checking
         // again afterwards means run() either sees the sleeper or we see its
         // publication (both sides use sequentially consistent operations).

@@ -29,7 +29,7 @@ The first target is the Phosphor Machine host on a uConsole (Raspberry Pi CM4, D
 | Dampers and pedal | Continuous half pedal, release velocity controls damper speed, damperless treble, silently held keys |
 | Sympathetic resonance | Strings sleep and wake on energy thresholds. An undamped string wakes when the board drives it. |
 | Plugin | DPF wrapper:<br>• 28 parameters, all implemented<br>• 5 programs<br>• versioned JSON state<br>• background coefficient design<br>• device config file |
-| Not implemented yet | • multi-threading |
+| Threads | Optional worker threads for the string update (`workers` in `device.conf`, default 0). Output is the same, bit for bit, for any number of workers. See [Performance](#performance). |
 
 Programs:
 
@@ -85,6 +85,8 @@ The file is `~/.config/aetherhammer/device.conf` (or `$XDG_CONFIG_HOME/aetherham
 max_quality = standard   # eco | standard | high
 sub_block = 8            # bridge bus delay in samples (1..32)
 modal_from_key = 64      # first key (0 = A0) using modal strings
+workers = 0              # extra threads for the string update (0..7; same output)
+worker_spin_us = 300     # idle workers spin this long before they sleep
 instrument = ~/.config/aetherhammer/grand.json   # optional instrument override file
 ```
 
@@ -93,7 +95,7 @@ instrument = ~/.config/aetherhammer/grand.json   # optional instrument override 
 | Tool | Purpose |
 | --- | --- |
 | `aether-render` | Offline rendering to float WAV.<br>• `--scenario c4\|scale\|chord\|pedal\|repetition\|velocities\|sympathetic`<br>• `--score file.txt` (lines `t on|off|cc|silent a [b]`)<br>• `--midi file.mid` (Standard MIDI File, all channels, CC 64/66/67), `--events-out` writes the score<br>• `--param symbol=value`, `--rigid` (no soundboard)<br>• `--instrument file.json` instrument override file<br>• `--batch file.txt` many independent notes with one design<br>• `--dump` prints the per-key design table, `--dump-json` the per-key model values |
-| `aether-bench` | Realtime load for idle, typical and worst-case (pedal, 10-key ff clusters) at all three quality levels.<br>Reports mean load, p99 and max block time, ns per sample, and cycles per sample with `--cpu-ghz`.<br>`AETHER_BENCH_MAXAT=1` also prints when the slowest block occurred. |
+| `aether-bench` | Realtime load for idle, typical and worst-case (pedal, 10-key ff clusters) at all three quality levels.<br>Reports mean load, p99 and max block time, ns per sample, and cycles per sample with `--cpu-ghz`.<br>`--workers N` uses worker threads (load is then the audio thread's wall time), `--realtime` paces blocks like a host does, `--worker-spin-us` sets the workers' spin time.<br>`AETHER_BENCH_MAXAT=1` also prints when the slowest block occurred. |
 | `aether-clap-smoke` | Minimal CLAP host. It checks background design, note playback, a rebuild during playback, and state round-trip. |
 | `tools/python/refcompare.py` | Compares a render against a recording of the same MIDI and tunes parameters to it. See [Calibration against recordings](#calibration-against-recordings). |
 | `tools/python/measure.py` | Measures a piano from single-note recordings and fits the instrument description to it. See [Instrument description](#instrument-description). |
@@ -332,6 +334,24 @@ Means of two runs. Numbers include the full output chain (room on), duplex and a
 
 The worst case at Standard is about 18.5k cycles per sample with two planes and 11–12k with one (the plan estimated 17.6k). The Cortex-A72 typically needs 2–3× as many cycles. Scaled from the earlier, quieter one-plane measurement (7.8k cycles), the Standard worst case on the CM4 at 1.5 GHz is 85–130 % of one core with two planes (50–75 % with one). The worst case therefore needs worker threads or a cheaper horizontal plane on the device. This is an estimate, not a measurement.
 
+### Worker threads
+
+`workers = N` in `device.conf` (or `EngineOptions::workers`) splits the string update over the audio thread and N worker threads. The strings are about 90 % of the work, and within one sub-block (8 samples) every key reads only the board's prediction and its own state. Each sub-block, the awake keys are cut into contiguous ranges of about equal cost: modal treble keys cost up to 3× a bass key. Everything per key happens on the thread that owns its range, including damper motion, string-side noises (each key has its own generator) and the sleep test. The audio thread then sums the keys' forces into the bridge zones in a fixed order, so the output is the same, bit for bit, for any number of workers (test `workers`).
+
+Two layouts that did not work, for the record. Keys handed out one by one, or interleaved over the threads, were slower than one thread: neighbouring keys share cache lines and prefetch streams, and every sub-block moved them between cores. With one worker, each half of the keys then took longer than all keys on one thread. The same happened while the audio thread still did per-key bookkeeping before and after the parallel part.
+
+Worst case, audio-thread load per block (% of the block period), blocks paced like a host calls them, same container:
+
+| Workers | Eco | Standard | High |
+| --- | --- | --- | --- |
+| 0 | 22.5 | 24.5 | 32.1 |
+| 1 | 17.5 | 18.6 | 23.9 |
+| 2 | 15.1 | 16.3 | 18.7 |
+| 3 | 12.0 | 13.9 | 15.4 |
+| 3, `worker_spin_us = 3000` | 10.6 | 10.7 | 13.8 |
+
+Typical scenario with 3 workers: 6.8–7.0 % (9.8–11.8 % without). Idle workers spin for `worker_spin_us` (default 300 µs) and then sleep. Each `process()` call wakes them first, but on this VM part of a block still runs before they are back. A spin longer than the block period (2.7 ms at 128 frames) keeps them awake while audio runs: 15–25 % faster again, at the price of cores that never idle. Without the pacing (`aether-bench` without `--realtime`) 3 workers reach 8.7/11.0/16.7 %. On the CM4 the Standard worst case would drop from the estimated 85–130 % of one core to roughly 50–75 % with 3 workers; whether its four A72 cores scale like this container is open until it is measured there.
+
 Max block times on the container sometimes exceed 100 %. Those spikes come from the VM scheduler: they occur at random times, even in the idle scenario. p99 stays below 32 %.
 
 ## Design notes
@@ -353,7 +373,7 @@ Max block times on the container sometimes exceed 100 %. Those spikes come from 
 1. Benchmark gate on the uConsole itself, including thermals, plus 10 minutes in Phosphor with xrun and allocation counters.
 2. Hammer parameters. `measure.py hammers` matches the reference take's level growth over velocity within 1–3 dB per step at 7 of the 8 keys of the velocity section (C1: 21.7 dB from velocity 16 to 127 in the render, 24.3 dB in the reference; A7: 32.5 dB and 31.3 dB), and the attack's partial envelope within about ±10 dB per third octave at most keys. C6 spans 34.5 dB against the reference's 22.9 dB: its pianissimo is 7 dB too quiet, the price of the softer, heavier hammer (8.5 g, exponent 4.25; contact 2.0 ms at velocity 16, 1.0 ms at 80, 0.75 ms at 127). Stiffness and felt exponent still trade off: the bass fits a 20× stiffness with a felt exponent 2 higher, which is soft at small compression. Absolute attack brightness at mezzoforte against the reference, mean over the keys of the ring and velocity sections: A0–B2 −1 dB, C3–B3 −2 dB, C4–F♯5 +2.5 dB, G5–G6 +5.4 dB (+14 dB before mass and absolute brightness were fitted; C6 +20 → +9 dB), G♯6–C8 −0.4 dB; single keys scatter by ±5–15 dB. An earlier version of this list blamed C6 on a notch in the resonator bank. There is none: the bank's response is flat across C6's first partials, and a render with a rigid bridge has the same spectrum.
 3. Calibration against the reference take. Fitted: tuning, B, string losses, dampers, strike point (`fit`); two-stage decay of the fundamental (`decay`, RMS envelope error per key, median: 0.9 dB A0–B2, 2.1 dB C3–B4, 4.9 dB C5–B6, 4.2 dB C7–C8); hammers and velocity curve (`hammers`). The treble's remaining decay error is mostly the beat pattern of the unisons, which `unisonCents` per key might capture. The reference take contains a small room: the ring below f0 after a treble note decays with a T60 of 0.5–0.8 s, flat from 100 Hz to 1 kHz, which no soundboard does. Microphones, room and radiation corners are fitted on the music section (`tune_mic_room.json`, one run per microphone preset): ORTF fits best (tune cost 3.53; hall far 3.63, player 3.95, AB close 3.98) at `mic_distance` 1.53 m, `board_level` 1.01, `room_on` 1, `reverb_time` 0.65 s, `room_size` 0.20 (0.6–0.7 s above 250 Hz; 0.8–1.0 s at 100–160 Hz). Every preset found the same room within 0.02 s. Nelder–Mead left the radiation corners near their start values; a grid over `radLpHz` 3.5–10 kHz and `radLpOrder` 1–3 found 5 kHz at order 3 (LTAS term 1.65 → 1.39), and `radHpHz` 45 Hz instead of 60 lifts 62 Hz by 2 dB (1.33). These corners go into the fitted instrument file; the engine's defaults (60 Hz, 7 kHz, order 1) stay. Long-term spectrum of the music section against the reference: within ±5.5 dB from 39 Hz to 10 kHz (before: ±8 dB from 79 Hz, −15 dB at 62 Hz). The remaining ripple is narrow (−5.5 dB at 62 Hz, +4.1 dB at 315 Hz, +5.3 dB at 2.5 kHz, −4.7 dB at 5 kHz) and no global corner moves it. refcompare terms other than decay: 4.9 → 3.3 (ltas 1.26, spectro 1.86, free_decay 0.16). The decay term (5.7–6.7) is not part of this stage: it belongs to the strings and moves by 1 between renders that differ only in rounding of the room parameters. The steeper low-pass lowers the hammer fit's total cost from 27.4 to 26.4. Another `hammers` pass on the new corners (6 sweeps) brings it to 25.7 and the LTAS term from 1.33 to 1.26. It raises stiffness and exponent together in the bass and at C6, so the contact times change by less than 0.2 ms. It leaves A7 alone: no hammer change there lowers its cost, and its attack stays 4–9 dB darker than the reference at mf–ff (C7 within 2 dB). The remaining ripple turned out to be mostly the radiation bank's random layout: moving the bank's start from 250 to 200 or 320 Hz moved bands far above it by 5–9 dB. The case modes cannot help (6 resonators at 98–870 Hz that only add energy; ten times their coupling moves the LTAS term by 0.04). With the bank flattened (see Status) the music section's LTAS term drops from 1.26 to 1.06. A fitted radiation EQ (`refcompare.py eq` on the ring and music sections, ±1.5 dB from 125 Hz to 8 kHz) brings it to 1.04 and the ring section from 1.99 to 1.95; the fine long-term spectrum from 99 Hz up is within 2.3 dB rms (ring) and 1.5 dB rms (music). Below 100 Hz the two sections disagree (39 Hz: ring +11 dB, music −4 dB): that is note content, so the EQ leaves the low end alone. Its likely cause is the bass: the hammer fit shows C1's fundamental 22 dB too strong against its own partials, C2's 6 dB weak, which points at the board's radiation below its first modes, not at a filter. With the flattened bank and the EQ, the hammer fit's cost falls from 25.7 to 23.7 without a refit (C6 10.7 → 7.7), but A7 goes 6–12 dB darker than the reference at mf–ff (3.7 → 5.7): the bank's random spill above the steep 5 kHz low-pass used to brighten its upper partials. Not fitted yet: soundboard (bass radiation), action noise spectra, duplex level.
-4. Optional worker threads per string group (single-threaded by default). With two string planes the worst case likely exceeds one CM4 core (see [Performance](#performance)). Cheaper options: modal horizontal planes with fewer modes, or the horizontal plane only where the aftersound is audible.
+4. Worker threads are in (see [Worker threads](#worker-threads)); their scaling on the CM4 is part of item 1. If the device still misses the gate: modal horizontal planes with fewer modes, or the horizontal plane only where the aftersound is audible.
 5. Phosphor host fix: check the program-change flag before the hidden-parameter filter, so MIDI program change reaches DPF's program parameter.
 6. The CLAP descriptor has no version string (a DPF TODO).
 

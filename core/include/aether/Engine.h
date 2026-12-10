@@ -38,6 +38,7 @@ struct EngineOptions {
     // Extra threads for the string update (0: everything on the audio
     // thread). Output does not depend on it, bit for bit.
     int workers = 0;
+    int workerSpinUs = 300;     // idle workers spin this long before they sleep
     // Plugin use: prepare() does not design coefficients; process() outputs
     // silence until the control thread has published the first set.
     bool deferDesign = false;
@@ -112,7 +113,9 @@ public:
         int    releaseAt = -1;    // sample of the release inside the sub-block
     };
 
-    struct Chorus {
+    // Cache-line aligned: neighbouring keys may run on different worker
+    // threads, and both ends of the struct are written every sample.
+    struct alignas(128) Chorus {
         // waveguide
         float* buf[kMaxStringsPerKey]{};
         int    cap[kMaxStringsPerKey]{};
@@ -145,8 +148,8 @@ public:
         // common
         Hammer hammer;
         float  energy = 0;
-        bool   awake = false;
         int    awakeSamples = 0;
+        uint64_t rng = 0;         // friction noise of this key (own generator: keys may run on any thread)
         bool   keyDown = false;
         float  damper = 1;        // 1 = damper fully on the strings
         float  damperTarget = 1;
@@ -175,6 +178,7 @@ private:
     void processModal(int key, int n, float sympGain, const float* extF, float duplexBridge, float duplexRad);
     static void stringJob(void* self, int job);
     void runStringJob(int job);
+    float stringCost(int key) const;
     double hammerStep(Hammer& h, const HammerCoeffs& hc, double ysPred, double compliance);
     void swapCoefficientsIfReady();
     void onCoefficientsChanged(bool crossfade);
@@ -236,13 +240,24 @@ private:
     // string-side noise force prepared before the update. Keys write only
     // their own slot, so they can run on any thread; the slots are summed
     // into the zones in wake order afterwards.
-    struct KeyOut {
-        float f[kMaxSubBlock], r[kMaxSubBlock], k[kMaxSubBlock], ext[kMaxSubBlock];
-        bool  useExt;
+    // Written by the thread that updates the key, read by the audio thread:
+    // forces per sample (f, r, k interleaved, so a sub-block of 8 samples
+    // is 96 bytes) and the key's status after the sub-block.
+    struct alignas(128) KeyOut {
+        float frk[kMaxSubBlock][3];
+        bool  released;           // hammer fell off the string (back-check noise)
+        bool  sleepReq;           // quiet enough to sleep
+        bool  watchdog;           // energy not finite or runaway
+        float releaseV;
+        int   releaseAt;
     };
     KeyOut keyOut_[kNumKeys]{};
+    // Owned by the audio thread (kept apart from the per-key state the
+    // workers write): which keys are awake, and which share updates them.
+    bool   awake_[kNumKeys]{};
+    int8_t shareOf_[kNumKeys]{};
     struct StringJob { int n; float symp, duplexBridge, duplexRad; } job_{};
-    int shares_ = 1;   // string jobs per sub-block: key % shares_ (1 + workers)
+    int shares_ = 1;   // string jobs per sub-block (1 + workers)
     WorkerPool pool_;
     bool priorityMatched_ = false;
     int   samplesSinceSustain_ = 0;

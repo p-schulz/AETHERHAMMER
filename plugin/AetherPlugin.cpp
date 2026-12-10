@@ -39,6 +39,7 @@ struct DeviceConfig {
     int subBlock = 8;
     int modalFromKey = 64;
     int workers = 0;      // extra threads for the string update
+    int workerSpinUs = 300;
     std::string instrument; // optional instrument override file (JSON)
 };
 
@@ -76,6 +77,8 @@ DeviceConfig loadDeviceConfig() {
             cfg.modalFromKey = std::clamp(std::atoi(v.c_str()), 0, aether::kNumKeys);
         } else if (k == "workers") {
             cfg.workers = std::clamp(std::atoi(v.c_str()), 0, 7);
+        } else if (k == "worker_spin_us") {
+            cfg.workerSpinUs = std::clamp(std::atoi(v.c_str()), 0, 100000);
         } else if (k == "instrument") {
             cfg.instrument = v;
             if (!v.empty() && v[0] == '~')
@@ -237,6 +240,7 @@ protected:
         opt.subBlock = device_.subBlock;
         opt.modalFromKey = device_.modalFromKey;
         opt.workers = device_.workers;
+        opt.workerSpinUs = device_.workerSpinUs;
         opt.deferDesign = true; // the control thread designs; silence until then
         engine_.prepare(getSampleRate(), int(getBufferSize()), opt);
         prepared_ = true;
