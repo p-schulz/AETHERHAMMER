@@ -1,7 +1,8 @@
 name: release
 
-# Builds the LV2 and VST3 plugins for x86_64 and aarch64 and publishes them,
-# with the instrument files in instruments/, as a GitHub release. Push a tag (git tag v0.1.0 && git push origin v0.1.0), or
+# Builds the LV2 and VST3 plugins and the command-line tools (aether-bench,
+# aether-render) for x86_64 and aarch64 and publishes them, with the
+# instrument files in instruments/, as a GitHub release. Push a tag (git tag v0.1.0 && git push origin v0.1.0), or
 # run the workflow by hand for an existing tag.
 #
 # The builds run in Debian 12 (glibc 2.36, GCC 12) with libstdc++ and libgcc
@@ -54,17 +55,19 @@ jobs:
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DAETHER_BUILD_PLUGIN=ON -DAETHER_BUILD_TESTS=OFF -DAETHER_BUILD_TOOLS=OFF
+          -DAETHER_BUILD_PLUGIN=ON -DAETHER_BUILD_TESTS=OFF -DAETHER_BUILD_TOOLS=ON
           "-DAETHER_PLUGIN_TARGETS=vst3;lv2"
           "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
           "-DCMAKE_MODULE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
+          "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
           ${{ matrix.cmake_args }}
       - name: Build
         run: cmake --build build
       - name: Check runtime dependencies
         run: |
           set -euo pipefail
-          for f in build/bin/aetherhammer.lv2/*.so build/bin/aetherhammer.vst3/Contents/*/*.so; do
+          for f in build/bin/aetherhammer.lv2/*.so build/bin/aetherhammer.vst3/Contents/*/*.so \
+                   build/tools/bench/aether-bench build/tools/render/aether-render; do
             needed=$(readelf -d "$f" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | tr '\n' ' ')
             glibc=$(readelf -W --dyn-syms "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
             echo "$f: needs $needed($glibc)"
@@ -72,6 +75,15 @@ jobs:
               echo "::error::$f links libstdc++ or libgcc_s dynamically"
               exit 1
             fi
+          done
+      - name: Tools start
+        run: |
+          set -euo pipefail
+          run=""
+          if [ "${{ matrix.arch }}" = aarch64 ]; then run="qemu-aarch64 -L /usr/aarch64-linux-gnu"; fi
+          for t in build/tools/bench/aether-bench build/tools/render/aether-render; do
+            $run "$t" --help > usage.txt
+            echo "$t: $(head -1 usage.txt)"
           done
       - name: Package
         run: |
@@ -81,6 +93,9 @@ jobs:
           cd build/bin
           zip -r "../../dist/aetherhammer-$TAG-linux-${{ matrix.arch }}-lv2.zip" aetherhammer.lv2 LICENSE
           zip -r "../../dist/aetherhammer-$TAG-linux-${{ matrix.arch }}-vst3.zip" aetherhammer.vst3 LICENSE
+          cd ../..
+          zip -j "dist/aetherhammer-$TAG-linux-${{ matrix.arch }}-tools.zip" \
+            build/tools/bench/aether-bench build/tools/render/aether-render LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: aetherhammer-${{ matrix.arch }}
@@ -112,6 +127,7 @@ jobs:
           | --- | --- |
           | `*-linux-x86_64-*.zip` | 64-bit PCs |
           | `*-linux-aarch64-*.zip` | 64-bit Arm: uConsole, Raspberry Pi 4/5 (tuned for Cortex-A72) |
+          | `*-tools.zip` | `aether-bench` (CPU load of the engine, see the README's Performance section) and `aether-render` (offline rendering) |
           | `*.json` | Instrument files (see below) |
 
           Requires glibc 2.36 or newer (Debian 12, Raspberry Pi OS bookworm, Ubuntu 23.04 and newer). Unzip LV2 into `~/.lv2/` and VST3 into `~/.vst3/`. Quality ceiling, engine layout and an optional instrument file are set per device in `~/.config/aetherhammer/device.conf` (see the README).

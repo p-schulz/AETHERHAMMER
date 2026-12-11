@@ -61,7 +61,7 @@ Lid, microphone and room parameters trigger a redesign of the output chain only 
 
 ## Download
 
-[Releases](https://github.com/p-schulz/AETHERHAMMER/releases) carry the LV2 and VST3 plugins for Linux x86_64 and aarch64 (uConsole, Raspberry Pi 4/5; tuned for Cortex-A72). Unzip LV2 into `~/.lv2/` and VST3 into `~/.vst3/`. They need glibc 2.36 or newer (Debian 12, Raspberry Pi OS bookworm, Ubuntu 23.04 and newer); libstdc++ is linked in.
+[Releases](https://github.com/p-schulz/AETHERHAMMER/releases) carry the LV2 and VST3 plugins for Linux x86_64 and aarch64 (uConsole, Raspberry Pi 4/5; tuned for Cortex-A72). Unzip LV2 into `~/.lv2/` and VST3 into `~/.vst3/`. The `tools` zip holds `aether-bench` and `aether-render` for measuring and rendering on the device itself, for example `./aether-bench --realtime --workers 3 --scenario worst`. They need glibc 2.36 or newer (Debian 12, Raspberry Pi OS bookworm, Ubuntu 23.04 and newer); libstdc++ is linked in.
 
 From 0.1.3 on, the plugin plays the calibrated grand by default: the built-in grand fitted to a recording of `calibration/calibration.mid` (strings, decay, hammers and radiation; see [Open items](#open-items), item 3), with the parameter values it was fitted with. Releases also carry the file itself, `calibrated_grand.json` (the same as `instruments/calibrated_grand.json`), for `aether-render` and as a starting point for your own fits.
 
